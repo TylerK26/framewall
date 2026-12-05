@@ -10,8 +10,10 @@
 #   framewall apps         list the wall presets (their app names)
 #   framewall up PRESET    create the wall for a preset (Sunshine runs this)
 #   framewall down         remove the virtual monitors again
-#   framewall status       show services and screens
+#   framewall status       show services, screens and the GPU/encoder in use
 #   framewall uninstall    stop and remove the service (config is kept)
+#   framewall serve        run Sunshine (the service runs this; it picks the
+#                          GPU and encoder each time it starts)
 #
 # Settings: ~/.config/framewall/config (see config.example). After editing
 # presets, run `framewall install` again; pairing is kept.
@@ -27,8 +29,8 @@ SELF="$(readlink -f "$0")"
 NAME="$(hostname -s) wall"               # how the host shows up in Moonlight
 PORT=48389                               # Sunshine base port (uses PORT-5 .. PORT+21)
 SUNSHINE="$HOME/.local/opt/sunshine-wall/bin/sunshine"
-ENCODER=vaapi                            # vaapi | nvenc | vulkan | software
-ADAPTER=""                               # e.g. /dev/dri/renderD128 (empty = Sunshine's choice)
+ENCODER=auto                             # auto | vaapi | nvenc | vulkan | software
+ADAPTER=""                               # GPU render node, e.g. /dev/dri/renderD128 (empty = the one KWin draws on)
 VAAPI_QUALITY=speed                      # vaapi encoder preset: speed | balanced | quality | auto
 FEC_PERCENT=""                           # error correction share of the stream (empty = Sunshine's 20)
 PHYSICAL=all                             # physical screens in the wall: all | primary |
@@ -43,6 +45,130 @@ EXTRA_SUNSHINE_CONFIG=""                 # extra lines appended to sunshine.conf
 [[ -r "$CONFIG" ]] && . "$CONFIG"
 
 die() { echo "framewall: $*" >&2; exit 1; }
+
+# ---- GPU and encoder ----------------------------------------------------------
+# Sunshine must encode on the GPU KWin draws on: KWin hands it the screen as
+# GPU buffers that only that GPU can read. On a hybrid laptop that GPU
+# changes with the MUX mode (integrated, hybrid: Intel; discrete: NVIDIA), so
+# `serve` works it out every time the service starts.
+
+# A DRM device (sysfs, e.g. /sys/class/drm/card2/device) -> its render node.
+render_node_of() {
+    local n
+    for n in "$1"/drm/renderD*; do [[ -e "$n" ]] && { echo "/dev/dri/${n##*/}"; return 0; }; done
+    return 1
+}
+
+# The GPU KWin draws on, as its sysfs device. Tries, in order:
+#   1. the compositor's linux-dmabuf main device (wayland-info, from wayland-utils)
+#   2. KWin's OpenGL vendor (its support information), matched to a GPU of that
+#      vendor, preferring one with a screen connected
+#   3. the boot GPU
+compositor_gpu_device() {
+    local n hex
+    if command -v wayland-info >/dev/null; then
+        hex=$(wayland-info 2>/dev/null | sed -n 's/.*main device: 0x\([0-9A-Fa-f]*\).*/\1/p' | head -1)
+        if [[ -n "$hex" ]]; then
+            local d=$((16#$hex)) maj min
+            maj=$(( ((d >> 8) & 0xfff) | ((d >> 32) & ~0xfff) ))
+            min=$(( (d & 0xff) | ((d >> 12) & ~0xff) ))
+            for n in /sys/class/drm/*; do
+                [[ "$(cat "$n/dev" 2>/dev/null)" == "$maj:$min" ]] && { readlink -f "$n/device"; return 0; }
+            done
+        fi
+    fi
+    local gl want=""
+    gl=$( (qdbus6 org.kde.KWin /KWin supportInformation || qdbus org.kde.KWin /KWin supportInformation) 2>/dev/null |
+        sed -n 's/^OpenGL vendor string: //p' | head -1)
+    case "$gl" in
+    *NVIDIA*) want=0x10de ;;
+    *Intel*) want=0x8086 ;;
+    *AMD*|*ATI*|*"Advanced Micro"*) want=0x1002 ;;
+    esac
+    if [[ -n "$want" ]]; then
+        local first="" dev c
+        for n in /sys/class/drm/card[0-9]*; do
+            [[ "$n" == *-* ]] && continue  # connectors
+            dev=$(readlink -f "$n/device")
+            [[ "$(cat "$dev/vendor" 2>/dev/null)" == "$want" ]] || continue
+            [[ -z "$first" ]] && first=$dev
+            for c in "$n"-*/status; do
+                [[ "$(cat "$c" 2>/dev/null)" == connected ]] && { echo "$dev"; return 0; }
+            done
+        done
+        [[ -n "$first" ]] && { echo "$first"; return 0; }
+    fi
+    for n in /sys/class/drm/card[0-9]*; do
+        [[ "$n" == *-* ]] && continue
+        [[ "$(cat "$n/device/boot_vga" 2>/dev/null)" == 1 ]] && { readlink -f "$n/device"; return 0; }
+    done
+    return 1
+}
+
+vendor_name() {
+    case "$1" in 0x10de) echo NVIDIA ;; 0x8086) echo Intel ;; 0x1002) echo AMD ;; *) echo "vendor $1" ;; esac
+}
+
+# Whether the patched Sunshine was built with CUDA (NVENC); sunshine/build.sh records it.
+sunshine_has_nvenc() {
+    grep -qx 'cuda=ON' "$(dirname "$(dirname "$SUNSHINE")")/share/framewall-build" 2>/dev/null
+}
+
+# Sets GPU_NODE, GPU_VENDOR, USE_ENCODER, USE_ADAPTER from the config and the
+# GPU KWin draws on (ADAPTER, if set, names the GPU instead).
+pick_encoder() {
+    local dev=""
+    if [[ -n "$ADAPTER" ]]; then
+        dev=$(readlink -f "/sys/class/drm/${ADAPTER##*/}/device" 2>/dev/null || true)
+        GPU_NODE=$ADAPTER
+    else
+        dev=$(compositor_gpu_device || true)
+        GPU_NODE=$( [[ -n "$dev" ]] && render_node_of "$dev" || true)
+    fi
+    GPU_VENDOR=$( [[ -n "$dev" ]] && cat "$dev/vendor" 2>/dev/null || true)
+    USE_ENCODER=$ENCODER
+    if [[ "$USE_ENCODER" == auto ]]; then
+        case "$GPU_VENDOR" in
+        0x10de) if sunshine_has_nvenc; then USE_ENCODER=nvenc; else USE_ENCODER=vulkan; fi ;;
+        0x8086|0x1002) USE_ENCODER=vaapi ;;
+        *) USE_ENCODER=software ;;
+        esac
+    fi
+    # NVENC finds its GPU through CUDA; the others take the render node.
+    USE_ADAPTER=""
+    [[ "$USE_ENCODER" == vaapi || "$USE_ENCODER" == vulkan ]] && USE_ADAPTER=$GPU_NODE
+    return 0
+}
+
+describe_encoder() {
+    local why=""
+    [[ "$ENCODER" == auto ]] || why=" (set in $CONFIG)"
+    [[ "$ENCODER" == auto && "$GPU_VENDOR" == 0x10de && "$USE_ENCODER" == vulkan ]] &&
+        why=" (this Sunshine has no NVENC: rebuild it with the CUDA toolkit installed)"
+    echo "KWin draws on ${GPU_NODE:-an unknown GPU}${GPU_VENDOR:+ ($(vendor_name "$GPU_VENDOR"))}: encoder $USE_ENCODER$why"
+}
+
+write_sunshine_conf() {
+    cat > "$SUNSHINE_DIR/sunshine.conf" <<CONF
+# Generated by framewall (install, and each time the service starts); edits
+# are overwritten (use $CONFIG).
+# $(describe_encoder)
+sunshine_name = $NAME
+port = $PORT
+capture = kwin
+output_name = workspace
+encoder = $USE_ENCODER
+${USE_ADAPTER:+adapter_name = $USE_ADAPTER}
+$([[ "$USE_ENCODER" == vaapi && "$VAAPI_QUALITY" != auto ]] && echo "vaapi_quality = $VAAPI_QUALITY")
+${FEC_PERCENT:+fec_percentage = $FEC_PERCENT}
+system_tray = disabled
+file_apps = $SUNSHINE_DIR/apps.json
+file_state = $SUNSHINE_DIR/state.json
+credentials_file = $SUNSHINE_DIR/state.json
+log_path = $SUNSHINE_DIR/sunshine.log
+$EXTRA_SUNSHINE_CONFIG
+CONF
+}
 
 kscreen_json() { kscreen-doctor -j 2>/dev/null; }
 
@@ -296,23 +422,8 @@ cmd_install() {
     } > "$SUNSHINE_DIR/apps.json"
     python3 -m json.tool "$SUNSHINE_DIR/apps.json" >/dev/null || die "generated apps.json is invalid"
 
-    cat > "$SUNSHINE_DIR/sunshine.conf" <<CONF
-# Generated by framewall install; edits are overwritten (use $CONFIG).
-sunshine_name = $NAME
-port = $PORT
-capture = kwin
-output_name = workspace
-encoder = $ENCODER
-${ADAPTER:+adapter_name = $ADAPTER}
-$([[ "$ENCODER" == vaapi && "$VAAPI_QUALITY" != auto ]] && echo "vaapi_quality = $VAAPI_QUALITY")
-${FEC_PERCENT:+fec_percentage = $FEC_PERCENT}
-system_tray = disabled
-file_apps = $SUNSHINE_DIR/apps.json
-file_state = $SUNSHINE_DIR/state.json
-credentials_file = $SUNSHINE_DIR/state.json
-log_path = $SUNSHINE_DIR/sunshine.log
-$EXTRA_SUNSHINE_CONFIG
-CONF
+    pick_encoder
+    write_sunshine_conf
 
     cat > "$HOME/.config/systemd/user/framewall.service" <<UNIT
 [Unit]
@@ -321,8 +432,7 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-Environment=SUNSHINE_KWIN_WORKSPACE_REGION_FILE=$SUNSHINE_DIR/region
-ExecStart=$SUNSHINE $SUNSHINE_DIR/sunshine.conf
+ExecStart=$SELF serve
 ExecStopPost=$SELF down
 Restart=on-failure
 RestartSec=5
@@ -334,6 +444,7 @@ UNIT
     systemctl --user enable framewall.service >/dev/null
     systemctl --user restart framewall.service
     echo "framewall: Sunshine \"$NAME\" running on port $PORT"
+    echo "  $(describe_encoder)"
     echo "  pair from Moonlight, then enter the PIN at https://localhost:$((PORT + 1))"
     echo "  firewall: allow TCP $((PORT - 5)),$PORT,$((PORT + 1)),$((PORT + 5)) (framewall-panels),$((PORT + 21)) and UDP $((PORT + 9))-$((PORT + 11)),$((PORT + 13))"
     echo "  wall presets (framewall-vr picks the one at the headset's refresh rate):"
@@ -349,8 +460,24 @@ cmd_uninstall() {
     echo "framewall: service removed (config and pairing kept in $CONFIG_DIR)"
 }
 
+# The service: pick the GPU and encoder for this boot's GPU mode, then run Sunshine.
+cmd_serve() {
+    [[ -x "$SUNSHINE" ]] || die "patched Sunshine not found at $SUNSHINE"
+    mkdir -p "$SUNSHINE_DIR"
+    pick_encoder
+    write_sunshine_conf
+    echo "framewall: $(describe_encoder)" >&2
+    export SUNSHINE_KWIN_WORKSPACE_REGION_FILE="$SUNSHINE_DIR/region"
+    # Tells Sunshine which GPU KWin's frames come from (patch 0002).
+    [[ -n "${GPU_VENDOR:-}" ]] && export SUNSHINE_CAPTURE_GPU_VENDOR="$GPU_VENDOR"
+    exec "$SUNSHINE" "$SUNSHINE_DIR/sunshine.conf"
+}
+
 cmd_status() {
     systemctl --user list-units --all --no-legend 'framewall*' 2>/dev/null || true
+    pick_encoder
+    echo "$(describe_encoder)"
+    [[ -r "$SUNSHINE_DIR/sunshine.conf" ]] && sed -n 's/^encoder = /Sunshine is configured for: /p' "$SUNSHINE_DIR/sunshine.conf"
     kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -E '^Output|Geometry'
 }
 
@@ -361,5 +488,6 @@ up)        shift; cmd_up "$*" ;;
 down)      cmd_down ;;
 status)    cmd_status ;;
 uninstall) cmd_uninstall ;;
-*)         sed -n '2,18p' "$SELF"; exit 2 ;;
+serve)     cmd_serve ;;
+*)         sed -n '2,20p' "$SELF"; exit 2 ;;
 esac

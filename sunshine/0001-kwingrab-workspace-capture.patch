@@ -1,32 +1,18 @@
-From 964c0e0ff465e52e9540614f811445c134e81a80 Mon Sep 17 00:00:00 2001
+From fe9f1a8eb4469e32cb7b8a0e0bfd900bcf12865b Mon Sep 17 00:00:00 2001
 From: Tyler Kindell <tylerkindell08@gmail.com>
 Date: Sat, 7 Nov 2026 14:33:38 -0800
-Subject: [PATCH] kwingrab: add 'workspace' output (all outputs, or a region
- file, as one stream)
+Subject: [PATCH 1/2] kwingrab: add 'workspace' output (all outputs, or a
+ region file, as one stream)
 
 output_name = workspace captures the bounding box of all outputs via KWin's
 stream_region. If SUNSHINE_KWIN_WORKSPACE_REGION_FILE names a file holding
 "x y width height", that region is captured instead.
 ---
- cmake/dependencies/Boost_Sunshine.cmake |  2 +-
- src/platform/linux/kwingrab.cpp         | 65 +++++++++++++++++++++++--
- 2 files changed, 61 insertions(+), 6 deletions(-)
+ src/platform/linux/kwingrab.cpp | 65 ++++++++++++++++++++++++++++++---
+ 1 file changed, 60 insertions(+), 5 deletions(-)
 
-diff --git a/cmake/dependencies/Boost_Sunshine.cmake b/cmake/dependencies/Boost_Sunshine.cmake
-index f0ff9a78..52973810 100644
---- a/cmake/dependencies/Boost_Sunshine.cmake
-+++ b/cmake/dependencies/Boost_Sunshine.cmake
-@@ -33,7 +33,7 @@ endif()
- if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.30")
-     cmake_policy(SET CMP0167 NEW)  # Get BoostConfig.cmake from upstream
- endif()
--find_package(Boost CONFIG ${BOOST_VERSION} EXACT COMPONENTS ${BOOST_COMPONENTS})
-+find_package(Boost CONFIG ${BOOST_VERSION} COMPONENTS ${BOOST_COMPONENTS})
- if(NOT Boost_FOUND)
-     message(STATUS "Boost v${BOOST_VERSION} package not found in the system. Falling back to FetchContent.")
-     include(FetchContent)
 diff --git a/src/platform/linux/kwingrab.cpp b/src/platform/linux/kwingrab.cpp
-index 93431871..e1b2d003 100644
+index 22cf46dd..fa7e782a 100644
 --- a/src/platform/linux/kwingrab.cpp
 +++ b/src/platform/linux/kwingrab.cpp
 @@ -9,6 +9,7 @@
@@ -37,7 +23,7 @@ index 93431871..e1b2d003 100644
  #include <array>
  #include <atomic>
  #include <chrono>
-@@ -269,6 +270,7 @@ namespace kwin {
+@@ -270,6 +271,7 @@ namespace kwin {
     */
    class screencast_t {
    public:
@@ -45,7 +31,7 @@ index 93431871..e1b2d003 100644
      screencast_t &operator=(screencast_t &&) = delete;  // Do not allow to copying
  
      ~screencast_t() {
-@@ -371,6 +373,10 @@ namespace kwin {
+@@ -378,6 +380,10 @@ namespace kwin {
          BOOST_LOG(info) << "[kwingrab] Found output: "sv << output_parameter->name << " order: "sv << output_parameter->order << " position: "sv << output_parameter->pos_x << "x"sv << output_parameter->pos_y << " resolution: "sv << output_parameter->width << "x"sv << output_parameter->height;
          output_names.emplace_back(output_parameter->name);
        }
@@ -56,7 +42,7 @@ index 93431871..e1b2d003 100644
        return output_names;
      }
  
-@@ -399,7 +405,53 @@ namespace kwin {
+@@ -406,7 +412,53 @@ namespace kwin {
          return -1;
        }
        struct wl_output *output = nullptr;
@@ -111,7 +97,7 @@ index 93431871..e1b2d003 100644
          for (auto const &[output_, params_] : outputs) {
            if (params_->name == output_name) {
              output = output_;
-@@ -408,14 +460,16 @@ namespace kwin {
+@@ -415,14 +467,16 @@ namespace kwin {
          }
        }
        // Fall back to first element from the map in case of error
@@ -130,7 +116,7 @@ index 93431871..e1b2d003 100644
          kde_screencast_stream_v1_ = zkde_screencast_unstable_v1_stream_output(kde_screencast_v1_, output, ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_EMBEDDED);
          zkde_screencast_stream_unstable_v1_add_listener(kde_screencast_stream_v1_, &stream_listener, this);
        } else {
-@@ -701,8 +755,9 @@ namespace kwin {
+@@ -695,8 +749,9 @@ namespace kwin {
          this->offset_y = screencast->out_params->pos_y;
          this->width = screencast->out_params->width;
          this->height = screencast->out_params->height;
@@ -143,5 +129,5 @@ index 93431871..e1b2d003 100644
        }
        return -1;
 -- 
-2.56.0
+2.56.1
 

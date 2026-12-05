@@ -13,13 +13,17 @@ PORT=48389
 # Patched Sunshine (built by sunshine/build.sh).
 SUNSHINE="$HOME/.local/opt/sunshine-wall/bin/sunshine"
 
-# Video encoder and GPU.
-#   vaapi  - Intel/AMD (set ADAPTER to the GPU's render node)
-#   nvenc  - NVIDIA (needs a Sunshine build with CUDA)
-# On hybrid laptops the integrated GPU is a good choice: it keeps the
-# discrete GPU free for games and lets it sleep.
-ENCODER=vaapi
-ADAPTER=/dev/dri/renderD128
+# Video encoder and GPU. auto (default): each time the service starts, use
+# the GPU KWin draws on (its screen buffers can only be read there), so a
+# hybrid laptop works in integrated, hybrid and discrete MUX mode alike:
+#   Intel / AMD -> vaapi on that GPU
+#   NVIDIA      -> nvenc (when Sunshine was built with the CUDA toolkit
+#                  installed, see sunshine/build.sh), else vulkan
+# `framewall status` shows what it picked. Set these only to override:
+#   ENCODER  vaapi | nvenc | vulkan | software
+#   ADAPTER  the GPU's render node, e.g. /dev/dri/renderD128
+ENCODER=auto
+ADAPTER=""
 # VA-API encoder preset: speed (default) | balanced | quality | auto.
 # "speed" is the encoder's fastest level: on an Intel Arc iGPU it encodes a
 # 5760x1200 wall at ~245 fps vs ~165 at the driver default, i.e. ~4 ms

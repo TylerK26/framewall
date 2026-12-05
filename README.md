@@ -81,14 +81,16 @@ sudo pacman -S --needed base-devel cmake ninja git boost nlohmann-json \
   `boost-libs`). Without it, Sunshine tries to build its own Boost, and that
   fails with current CMake (a `source_group` error in Boost.Locale).
 - **Node.js 20.19+ or 22.12+** with npm, for Sunshine's web UI.
-- For `--cuda` (NVENC on NVIDIA GPUs), also `cuda`.
+- **NVIDIA GPUs:** also `cuda` (the CUDA toolkit), for NVENC. The build turns
+  it on by itself when the toolkit is installed. Without it, NVIDIA falls back
+  to Sunshine's Vulkan encoder, which can show blocks of wrong colours.
 
 Then build:
 
 ```sh
 git clone https://github.com/TylerK26/framewall.git
 cd framewall
-./sunshine/build.sh          # add --cuda for NVENC (needs the CUDA toolkit)
+./sunshine/build.sh          # NVENC is built in when the CUDA toolkit is installed
 ```
 
 ### 2. Host: configure and start
@@ -236,7 +238,7 @@ Host (`~/.config/framewall/config`, see `host/config.example`):
 |---|---|
 | `PRESETS` | One line per wall: `"COUNT WIDTHxHEIGHT REFRESH"`, e.g. `"2 1920x1080 144"` |
 | `PHYSICAL` | Physical screens in the wall: `all` (default), `primary`, a list of output names, or `none`. Screens left out keep working where they are. |
-| `ENCODER` / `ADAPTER` | Sunshine encoder (`vaapi`, `nvenc`, …) and GPU render node |
+| `ENCODER` / `ADAPTER` | `auto` (default): the GPU KWin draws on, picked each time the service starts (VA-API on Intel/AMD, NVENC on NVIDIA if Sunshine was built with CUDA, else Vulkan), so hybrid laptops work in any MUX mode. Or set an encoder (`vaapi`, `nvenc`, `vulkan`, `software`) and render node |
 | `VAAPI_QUALITY` | VA-API encoder preset: `speed` (default; the fastest, which 144 Hz walls need), `balanced`, `quality`, `auto` |
 | `FEC_PERCENT` | Error correction share of the stream (Sunshine's default is 20); more rides out bigger bursts of Wi-Fi loss |
 | `PORT` | Sunshine base port (separate from a normal Sunshine on 47989) |
@@ -270,9 +272,11 @@ Headset (`~/.config/framewall-vr.conf`): `SIZE`, `SCREENS_SIZE`,
   adapter currently drops out briefly from time to time, which is the likely
   cause; it isn't framewall's encoder or decoder. A higher `FEC_PERCENT` or a
   lower `BITRATE_KBPS` may soften it.
-- **Hybrid laptops:** encode on the integrated GPU (`vaapi`). It keeps the
-  discrete GPU free for games and asleep when idle. An idle NVENC Sunshine
-  keeps an NVIDIA GPU awake.
+- **Hybrid laptops:** `ENCODER=auto` follows the MUX mode: in integrated and
+  hybrid mode KWin draws on the integrated GPU and framewall encodes there
+  (VA-API), keeping the discrete GPU free for games and asleep when idle; in
+  discrete mode it encodes on the NVIDIA GPU (NVENC). Switching modes needs a
+  reboot anyway, and the service picks again when it starts.
 
 ## Known limitations
 

@@ -1,39 +1,61 @@
 #!/usr/bin/env bash
-# Build Sunshine with framewall's "workspace" capture patch and install it to
-# a private prefix (default ~/.local/opt/sunshine-wall). Your normal Sunshine
-# package is not touched.
+# Build Sunshine with framewall's patches and install it to a private prefix
+# (default ~/.local/opt/sunshine-wall). Your normal Sunshine package is not
+# touched.
 #
-#   sunshine/build.sh [--prefix DIR] [--src DIR] [--cuda]
+#   sunshine/build.sh [--prefix DIR] [--src DIR] [--cuda | --no-cuda]
 #
-# The patch adds `output_name = workspace` to Sunshine's KWin capture: the
-# bounding box of all screens as one stream (KWin's stream_region).
+# The patches (0*.patch, applied in order):
+#   0001  `output_name = workspace` for Sunshine's KWin capture: the bounding
+#         box of all screens as one stream (KWin's stream_region).
+#   0002  SUNSHINE_CAPTURE_GPU_VENDOR: framewall tells Sunshine which GPU KWin
+#         draws on, so NVENC reads KWin's frames straight from the NVIDIA GPU
+#         on a hybrid laptop in discrete mode too.
+#
+# NVENC (NVIDIA's encoder) needs CUDA: it's built in when the CUDA toolkit is
+# installed (nvcc in PATH or /opt/cuda), unless --no-cuda. framewall's host
+# picks NVENC automatically when KWin draws on an NVIDIA GPU and this build
+# has it (see share/framewall-build in the prefix).
 #
 # Build dependencies (Arch/CachyOS names; see Sunshine's build docs for
 # others): base-devel cmake ninja git boost nlohmann-json nodejs npm shaderc
 # python-jinja python-setuptools libva libdrm libpipewire libpulse opus
 # miniupnpc libcap libevdev libnotify libayatana-appindicator numactl
 # wayland libx11 libxcb libxfixes libxrandr libxtst mesa vulkan-icd-loader
-# qt6-base qt6-svg curl openssl icu avahi. Add `cuda` for --cuda (NVENC).
+# qt6-base qt6-svg curl openssl icu avahi. Add `cuda` for NVENC.
 #
 # Copyright (C) 2026 framewall contributors. GPL-3.0-or-later.
 set -euo pipefail
 
 # Tested Sunshine commit (the patch applies to it as-is).
-SUNSHINE_COMMIT=019b1ba661d829e334706557a3e2bdc3d2374591
+SUNSHINE_COMMIT=90a05dcaacaf5cc060d2fd9757096e6f031044dd
 SUNSHINE_REPO=https://github.com/LizardByte/Sunshine.git
 
 here="$(cd "$(dirname "$0")" && pwd)"
 prefix="$HOME/.local/opt/sunshine-wall"
 src="$HOME/.cache/framewall/sunshine-src"
-cuda=OFF
+cuda=auto
 while [[ $# -gt 0 ]]; do
     case "$1" in
     --prefix) prefix="$2"; shift 2 ;;
     --src) src="$2"; shift 2 ;;
     --cuda) cuda=ON; shift ;;
-    *) echo "usage: $0 [--prefix DIR] [--src DIR] [--cuda]" >&2; exit 2 ;;
+    --no-cuda) cuda=OFF; shift ;;
+    *) echo "usage: $0 [--prefix DIR] [--src DIR] [--cuda | --no-cuda]" >&2; exit 2 ;;
     esac
 done
+
+# CUDA (for NVENC): Arch puts nvcc in /opt/cuda/bin, on PATH only in new login shells.
+if [[ "$cuda" != OFF ]] && ! command -v nvcc >/dev/null && [[ -x /opt/cuda/bin/nvcc ]]; then
+    export PATH="$PATH:/opt/cuda/bin" CUDA_PATH="${CUDA_PATH:-/opt/cuda}"
+fi
+if [[ "$cuda" == auto ]]; then
+    if command -v nvcc >/dev/null; then cuda=ON; else cuda=OFF; fi
+    echo "CUDA toolkit $([[ $cuda == ON ]] && echo found: building with NVENC || echo "not found: building without NVENC (install cuda for NVIDIA GPUs)")"
+elif [[ "$cuda" == ON ]] && ! command -v nvcc >/dev/null; then
+    echo "--cuda: nvcc not found (install the CUDA toolkit)" >&2
+    exit 1
+fi
 
 # Sunshine needs Boost >= 1.89 with its CMake files (Arch/CachyOS: the `boost`
 # package, not just `boost-libs`). Without it, Sunshine falls back to building
@@ -54,12 +76,8 @@ cd "$src"
 git fetch --quiet origin "$SUNSHINE_COMMIT" 2>/dev/null || true
 git checkout --quiet --force "$SUNSHINE_COMMIT"
 git submodule update --init --recursive --depth 1
-git -c user.name=framewall -c user.email=framewall@localhost am --quiet --3way "$here/0001-kwingrab-workspace-capture.patch" ||
-    { git am --abort 2>/dev/null; echo "patch did not apply" >&2; exit 1; }
-
-# Use the distribution's Boost instead of the exact pinned version.
-sed -i 's/find_package(Boost CONFIG ${BOOST_VERSION} EXACT COMPONENTS ${BOOST_COMPONENTS})/find_package(Boost CONFIG ${BOOST_VERSION} COMPONENTS ${BOOST_COMPONENTS})/' \
-    cmake/dependencies/Boost_Sunshine.cmake
+git -c user.name=framewall -c user.email=framewall@localhost am --quiet --3way "$here"/0*.patch ||
+    { git am --abort 2>/dev/null; echo "patches did not apply" >&2; exit 1; }
 
 export BRANCH=framewall COMMIT="$(git rev-parse HEAD)" BUILD_VERSION="framewall-${SUNSHINE_COMMIT:0:7}"
 cmake -S . -B build -G Ninja -Wno-dev \
@@ -78,7 +96,16 @@ cmake --build build -j "$(nproc)"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 DESTDIR="$stage" cmake --install build >/dev/null
-mkdir -p "$prefix"
-cp -a "$stage$prefix/." "$prefix/"
-echo "installed: $prefix/bin/sunshine"
+# What this build can do, for framewall's host (it picks the encoder).
+mkdir -p "$stage$prefix/share"
+printf 'commit=%s\ncuda=%s\n' "$SUNSHINE_COMMIT" "$cuda" > "$stage$prefix/share/framewall-build"
+# Swap the new prefix in whole: a running Sunshine keeps its files (the old
+# prefix stays as $prefix.old until the next build) and picks up the new
+# build when the framewall service restarts.
+mkdir -p "$(dirname "$prefix")"
+rm -rf "$prefix.new" "$prefix.old"
+cp -a "$stage$prefix" "$prefix.new"
+[[ -e "$prefix" ]] && mv "$prefix" "$prefix.old"
+mv "$prefix.new" "$prefix"
+echo "installed: $prefix/bin/sunshine (NVENC: $([[ $cuda == ON ]] && echo yes || echo no))"
 "$prefix/bin/sunshine" --version 2>&1 | grep -m1 -i version || true

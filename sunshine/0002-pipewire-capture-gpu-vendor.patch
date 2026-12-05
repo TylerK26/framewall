@@ -1,0 +1,47 @@
+From ec05c1ba50d08230a6e070d6a5d95e16da217c3e Mon Sep 17 00:00:00 2001
+From: framewall <framewall@localhost>
+Date: Fri, 4 Dec 2026 23:26:39 -0800
+Subject: [PATCH 2/2] pipewire: let the host name the compositor's GPU
+ (SUNSHINE_CAPTURE_GPU_VENDOR)
+
+Sunshine assumes any system with an Intel GPU is hybrid with the compositor
+on Intel, and sends CUDA through memory buffers. On a hybrid laptop in
+discrete (MUX) mode the compositor draws on NVIDIA, so the DMA-BUFs can go
+straight to CUDA. SUNSHINE_CAPTURE_GPU_VENDOR (a PCI vendor id, e.g. 0x10de)
+overrides the guess.
+---
+ src/platform/linux/pipewire.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/src/platform/linux/pipewire.cpp b/src/platform/linux/pipewire.cpp
+index 02e59473..5cec01bd 100644
+--- a/src/platform/linux/pipewire.cpp
++++ b/src/platform/linux/pipewire.cpp
+@@ -3,6 +3,7 @@
+  * @brief Shared classes for pipewire-based capture methods.
+  */
+ // standard includes
++#include <cstdlib>
+ #include <fstream>
+ 
+ // lib includes
+@@ -1547,6 +1548,16 @@ namespace pipewire {
+         }
+       }
+ 
++      // The guess above is wrong on a hybrid laptop switched to discrete mode
++      // (an Intel GPU exists, but the compositor draws on NVIDIA). A host that
++      // knows the compositor's GPU (its linux-dmabuf main device) names its
++      // PCI vendor here, e.g. 0x10de.
++      if (const char *vendor = std::getenv("SUNSHINE_CAPTURE_GPU_VENDOR"); vendor && *vendor) {
++        display_is_nvidia = std::string_view(vendor) == "0x10de"sv;
++        BOOST_LOG(info) << "[pipewire] Compositor GPU vendor "sv << vendor << " (SUNSHINE_CAPTURE_GPU_VENDOR): CUDA will use "sv
++                        << (display_is_nvidia ? "DMA-BUF"sv : "memory buffers"sv);
++      }
++
+       if (eglQueryDmaBufFormatsEXT && eglQueryDmaBufModifiersEXT) {
+         query_dmabuf_formats(egl_display.get());
+       }
+-- 
+2.56.1
+
