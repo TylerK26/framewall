@@ -25,3 +25,11 @@ AUDIO=1           # 0 = no sound from the PC
 HOST=""           # framewall host as Moonlight names it; empty = the first one ending in " wall"
 QUIT_ON_EXIT=1    # 1 = closing framewall-vr removes the virtual monitors on the PC
 PASSTHROUGH=0     # 1 = your room around the panels instead of a dark void (also in the menu: both grips)
+
+# Foveated streaming: a smaller stream, kept sharp where you look (eye
+# tracking; head direction without it) and a little softer elsewhere. Less
+# Wi-Fi traffic and less for the PC to encode, so big walls and 144 Hz keep
+# up. Also in the menu (both grips), from the next start.
+FOVEATED=0        # 1 = on
+FOVEATED_SCALE=0.7  # the stream's size per side, vs the wall (0.3-1; 0.7 = half the pixels)
+FOVEA=0.5         # the sharp part's share of the stream per side (0.2-0.8)

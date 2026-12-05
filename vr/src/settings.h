@@ -17,6 +17,9 @@ struct Settings {
     bool audio = true;
     bool quit_on_exit = true;
     bool passthrough = false;  // the room around the panels instead of the dark void
+    bool foveated = false;     // FOVEATED: a smaller stream, sharp where you look (fovea.h)
+    float foveated_scale = 0.7f;  // FOVEATED_SCALE: the stream's size per axis
+    float fovea = 0.5f;           // FOVEA: the sharp part's share of the stream per axis
     int seconds = 0;       // stop after this long (testing)
     bool list = false;
     bool quit = false;     // just quit the wall on the host

@@ -446,7 +446,7 @@ UNIT
     echo "framewall: Sunshine \"$NAME\" running on port $PORT"
     echo "  $(describe_encoder)"
     echo "  pair from Moonlight, then enter the PIN at https://localhost:$((PORT + 1))"
-    echo "  firewall: allow TCP $((PORT - 5)),$PORT,$((PORT + 1)),$((PORT + 5)) (framewall-panels),$((PORT + 21)) and UDP $((PORT + 9))-$((PORT + 11)),$((PORT + 13))"
+    echo "  firewall: allow TCP $((PORT - 5)),$PORT,$((PORT + 1)),$((PORT + 5)) (framewall-panels),$((PORT + 21)) and UDP $((PORT + 6)) (foveation),$((PORT + 9))-$((PORT + 11)),$((PORT + 13))"
     echo "  wall presets (framewall-vr picks the one at the headset's refresh rate):"
     local a
     while IFS= read -r a; do echo "    $a"; done < <(cmd_apps)
@@ -470,6 +470,8 @@ cmd_serve() {
     export SUNSHINE_KWIN_WORKSPACE_REGION_FILE="$SUNSHINE_DIR/region"
     # Tells Sunshine which GPU KWin's frames come from (patch 0002).
     [[ -n "${GPU_VENDOR:-}" ]] && export SUNSHINE_CAPTURE_GPU_VENDOR="$GPU_VENDOR"
+    # framewall-vr's foveation requests (patch 0003), UDP.
+    export SUNSHINE_FOVEATION_PORT=$((PORT + 6))
     exec "$SUNSHINE" "$SUNSHINE_DIR/sunshine.conf"
 }
 

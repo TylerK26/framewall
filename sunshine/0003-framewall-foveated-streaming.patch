@@ -1,0 +1,665 @@
+From feff83cf3066a85ce115446a71d837c93a24a409 Mon Sep 17 00:00:00 2001
+From: framewall <framewall@localhost>
+Date: Fri, 4 Dec 2026 23:57:26 -0800
+Subject: [PATCH] framewall: foveated streaming (warp around the headset's
+ gaze)
+
+With SUNSHINE_FOVEATION_PORT set, listen on that UDP port for
+framewall-vr's "FWFV 1 FX FY CX CY" requests. While they keep coming,
+the GL converter warps the capture into the (smaller) stream: the fovea
+at full resolution, the rest squeezed evenly, and writes the fovea
+centre into a 16-row strip under the picture so the headset can undo
+each frame's warp exactly. The encoder re-converts the last image when
+the fovea moves, so a still desktop follows the eyes too.
+---
+ src/platform/linux/framewall_fovea.h          | 151 ++++++++++++++++++
+ src/platform/linux/framewall_fovea_math.h     |  94 +++++++++++
+ src/platform/linux/graphics.cpp               |  75 +++++++++
+ src/platform/linux/graphics.h                 |  10 ++
+ src/video.cpp                                 |  46 +++++-
+ .../assets/shaders/opengl/ConvertUV.frag      |  56 ++++++-
+ .../linux/assets/shaders/opengl/ConvertY.frag |  53 +++++-
+ 7 files changed, 480 insertions(+), 5 deletions(-)
+ create mode 100644 src/platform/linux/framewall_fovea.h
+ create mode 100644 src/platform/linux/framewall_fovea_math.h
+
+diff --git a/src/platform/linux/framewall_fovea.h b/src/platform/linux/framewall_fovea.h
+new file mode 100644
+index 00000000..40c3f216
+--- /dev/null
++++ b/src/platform/linux/framewall_fovea.h
+@@ -0,0 +1,151 @@
++/**
++ * @file src/platform/linux/framewall_fovea.h
++ * @brief framewall foveated streaming: the fovea the headset asks for.
++ *
++ * With SUNSHINE_FOVEATION_PORT set, Sunshine listens on that UDP port for
++ * framewall-vr's requests:
++ *
++ *     FWFV 1 FX FY CX CY
++ *
++ * a fovea of FX x FY captured pixels centred on (CX, CY) in the captured
++ * image. While requests keep coming (framewall-vr sends one every 100 ms and
++ * at every change), the GL converter warps the capture into the stream
++ * (fovea at full resolution, the rest squeezed; see framewall_fovea_math.h)
++ * and writes the fovea centre into a strip under the picture. Two seconds
++ * without a request switch it off again.
++ */
++#pragma once
++
++#include "framewall_fovea_math.h"
++
++#include <arpa/inet.h>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <thread>
++#include <unistd.h>
++
++namespace fwfovea {
++
++  /**
++   * @brief One request from the headset.
++   */
++  struct request_t {
++    int fx = 0;  ///< Fovea width, captured pixels.
++    int fy = 0;  ///< Fovea height, captured pixels.
++    int cx = 0;  ///< Fovea centre x, captured pixels.
++    int cy = 0;  ///< Fovea centre y, captured pixels.
++
++    bool operator==(const request_t &o) const = default;
++  };
++
++  /**
++   * @brief The latest request and when it came.
++   */
++  struct live_t {
++    std::mutex mu;  ///< Guards the fields below.
++    request_t req;  ///< Latest request.
++    bool have = false;  ///< A request has come.
++    std::chrono::steady_clock::time_point last;  ///< When it came.
++    std::atomic<std::uint64_t> generation {0};  ///< Bumped when the request changes.
++  };
++
++  inline live_t &live() {
++    static live_t l;
++    return l;
++  }
++
++  inline constexpr auto kTimeout = std::chrono::seconds(2);
++
++  /**
++   * @brief Start the UDP listener (once), if SUNSHINE_FOVEATION_PORT is set.
++   */
++  inline void listen_once() {
++    static std::once_flag once;
++    std::call_once(once, [] {
++      const char *p = std::getenv("SUNSHINE_FOVEATION_PORT");
++      const int port = p ? std::atoi(p) : 0;
++      if (port <= 0 || port > 65535) {
++        return;
++      }
++      const int s = socket(AF_INET6, SOCK_DGRAM, 0);
++      if (s < 0) {
++        std::perror("framewall foveation: socket");
++        return;
++      }
++      int off = 0;
++      setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);  // IPv4 too
++      sockaddr_in6 addr {};
++      addr.sin6_family = AF_INET6;
++      addr.sin6_addr = in6addr_any;
++      addr.sin6_port = htons(std::uint16_t(port));
++      if (bind(s, reinterpret_cast<sockaddr *>(&addr), sizeof addr) < 0) {
++        std::perror("framewall foveation: bind");
++        close(s);
++        return;
++      }
++      std::thread([s] {
++        char buf[128];
++        while (true) {
++          const ssize_t n = recv(s, buf, sizeof buf - 1, 0);
++          if (n <= 0) {
++            continue;
++          }
++          buf[n] = 0;
++          int version = 0;
++          request_t r;
++          if (std::sscanf(buf, "FWFV %d %d %d %d %d", &version, &r.fx, &r.fy, &r.cx, &r.cy) != 5 || version != kVersion ||
++              r.fx <= 0 || r.fy <= 0 || r.cx < 0 || r.cy < 0) {
++            continue;
++          }
++          auto &l = live();
++          std::lock_guard lk(l.mu);
++          const bool expired = !l.have || std::chrono::steady_clock::now() - l.last > kTimeout;
++          if (expired || !(r == l.req)) {
++            l.generation++;
++          }
++          l.req = r;
++          l.have = true;
++          l.last = std::chrono::steady_clock::now();
++        }
++      }).detach();
++    });
++  }
++
++  /**
++   * @brief The current request, if the headset sent one recently.
++   */
++  inline bool current(request_t &out) {
++    listen_once();
++    auto &l = live();
++    std::lock_guard lk(l.mu);
++    if (!l.have || std::chrono::steady_clock::now() - l.last > kTimeout) {
++      return false;
++    }
++    out = l.req;
++    return true;
++  }
++
++  /**
++   * @brief Whether foveation is on (a recent request).
++   */
++  inline bool active() {
++    request_t r;
++    return current(r);
++  }
++
++  /**
++   * @brief Changes with every new fovea: the encoder re-converts the last
++   * captured image when it changes, so the picture follows the eyes even on a
++   * still desktop.
++   */
++  inline std::uint64_t generation() {
++    listen_once();
++    return live().generation.load();
++  }
++
++}  // namespace fwfovea
+diff --git a/src/platform/linux/framewall_fovea_math.h b/src/platform/linux/framewall_fovea_math.h
+new file mode 100644
+index 00000000..389d175e
+--- /dev/null
++++ b/src/platform/linux/framewall_fovea_math.h
+@@ -0,0 +1,94 @@
++// framewall foveated streaming: the warp both ends agree on.
++//
++// The host captures the wall at full size (S pixels per axis) and encodes a
++// smaller stream (D pixels per axis). Around the fovea (where the headset
++// says you're looking) F source pixels per axis keep their full resolution
++// (1:1); the rest of the wall is squeezed evenly into what's left on either
++// side. The warp is separable (x and y independently) and piecewise linear,
++// so it is cheap to apply on the host and to undo on the headset.
++//
++// Under the picture, kStripRows extra rows carry the fovea centre the frame
++// was made with, as black/white kBlock x kBlock blocks (one bit each), so the
++// headset undoes exactly the warp of each frame whatever the encoder does.
++//
++// This file is shared: framewall's vr/src/fovea_math.h and the Sunshine patch
++// (sunshine/0003-*.patch: src/platform/linux/framewall_fovea_math.h) must stay
++// identical.
++//
++// Copyright (C) 2026 framewall contributors. GPL-3.0-or-later.
++#pragma once
++
++#include <cstdint>
++
++namespace fwfovea {
++
++constexpr int kStripRows = 16;  // metadata rows under the picture
++constexpr int kBlock = 16;      // pixels per metadata bit (square blocks)
++constexpr int kBits = 48;       // magic 8 + x 16 + y 16 + check 8
++constexpr int kVersion = 1;     // of the UDP request ("FWFV 1 ...")
++
++// One axis of the warp, in whole pixels.
++struct Axis {
++    int S = 0;   // source (wall) size
++    int D = 0;   // destination (stream picture) size
++    int a = 0;   // first source pixel of the fovea
++    int F = 0;   // fovea size, the same in source and destination (1:1)
++    int dl = 0;  // destination pixels before the fovea
++};
++
++inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
++
++// The warp along one axis for a fovea of `F` source pixels centred on `c`.
++// Expects D < S (the stream is smaller than the wall).
++inline Axis axis(int S, int D, int F, int c) {
++    Axis x;
++    x.S = S;
++    x.D = D;
++    if (S <= 0 || D <= 0) return x;
++    if (D >= S) {  // nothing to squeeze
++        x.F = D;
++        return x;
++    }
++    x.F = clampi(F, 1, D - 2);  // leave some room for the periphery
++    x.a = clampi(c - x.F / 2, 0, S - x.F);
++    const int left = x.a, right = S - x.a - x.F, room = D - x.F;
++    x.dl = left + right > 0 ? int((int64_t(room) * left + (left + right) / 2) / (left + right)) : 0;
++    return x;
++}
++
++// Source position (pixels, continuous) -> destination position.
++inline float to_dest(const Axis &x, float s) {
++    const float a = float(x.a), F = float(x.F), dl = float(x.dl);
++    const float dr = float(x.D) - dl - F, sr = float(x.S) - a - F;
++    if (s < a) return a > 0 ? s * dl / a : 0.0f;
++    if (s < a + F) return dl + (s - a);
++    return dl + F + (sr > 0 ? (s - a - F) * dr / sr : 0.0f);
++}
++
++// Destination position -> source position.
++inline float to_source(const Axis &x, float d) {
++    const float a = float(x.a), F = float(x.F), dl = float(x.dl);
++    const float dr = float(x.D) - dl - F, sr = float(x.S) - a - F;
++    if (d < dl) return dl > 0 ? d * a / dl : 0.0f;
++    if (d < dl + F) return a + (d - dl);
++    return a + F + (dr > 0 ? (d - dl - F) * sr / dr : 0.0f);
++}
++
++// The metadata bits for a fovea centre (bit i = block i from the left).
++inline uint64_t pack(int cx, int cy) {
++    const uint64_t x = uint64_t(clampi(cx, 0, 65535)), y = uint64_t(clampi(cy, 0, 65535));
++    const uint64_t check = (0xA5 ^ x ^ (x >> 8) ^ y ^ (y >> 8) ^ 0x3C) & 0xff;
++    return 0xA5 | (x << 8) | (y << 24) | (check << 40);
++}
++
++// Back from the bits; false if they don't check out (a damaged strip).
++inline bool unpack(uint64_t bits, int &cx, int &cy) {
++    if ((bits & 0xff) != 0xA5) return false;
++    const int x = int((bits >> 8) & 0xffff), y = int((bits >> 24) & 0xffff);
++    if (pack(x, y) != (bits & ((uint64_t(1) << kBits) - 1))) return false;
++    cx = x;
++    cy = y;
++    return true;
++}
++
++}  // namespace fwfovea
+diff --git a/src/platform/linux/graphics.cpp b/src/platform/linux/graphics.cpp
+index fd99b1c9..e95c4117 100644
+--- a/src/platform/linux/graphics.cpp
++++ b/src/platform/linux/graphics.cpp
+@@ -12,6 +12,7 @@
+ 
+ // local includes
+ #include "graphics.h"
++#include "framewall_fovea.h"
+ #include "src/file_handler.h"
+ #include "src/logging.h"
+ #include "src/video.h"
+@@ -1183,6 +1184,9 @@ namespace egl {
+ 
+     auto width_i = 1.0f / sws.out_width;
+ 
++    sws.frame_width = out_width;
++    sws.frame_height = out_height;
++
+     {
+       constexpr std::array<const char *, 5> sources {{
+         SUNSHINE_SHADERS_DIR "/ConvertUV.frag",
+@@ -1254,6 +1258,16 @@ namespace egl {
+     gl::ctx.UseProgram(sws.program[1].handle());
+     gl::ctx.Uniform1fv(loc_width_i, 1, &width_i);
+ 
++    // framewall foveation uniforms (-1 where a program doesn't use one).
++    for (int p = 0; p < 2; p++) {
++      const char *names[5] = {"fov_on", "fov_x", "fov_y", "fov_d", "fov_bits"};
++      for (int i = 0; i < 5; i++) {
++        sws.fov_loc[p][i] = gl::ctx.GetUniformLocation(sws.program[p].handle(), names[i]);
++      }
++      gl::ctx.UseProgram(sws.program[p].handle());
++      gl::ctx.Uniform1i(sws.fov_loc[p][0], 0);
++    }
++
+     auto color_p = video::color_vectors_from_colorspace({video::colorspace_e::rec601, false, 8}, true);
+ 
+     int pipeline = configure_sws_pipeline(sws, color_p, std::move(tex), false);
+@@ -1382,6 +1396,10 @@ namespace egl {
+     if (is_yuv444) {
+       return convert_yuv444(fb);
+     }
++    in_blank = true;
++    auto blank_guard = util::fail_guard([this]() {
++      in_blank = false;
++    });
+     return convert_nv12(fb);
+   }
+ 
+@@ -1513,7 +1531,64 @@ namespace egl {
+     return 0;
+   }
+ 
++  bool sws_t::apply_fovea() {
++    fwfovea::request_t r;
++    constexpr int strip = fwfovea::kStripRows;
++    const int pic_h = frame_height - strip;
++    const bool on = !in_blank && fwfovea::current(r) && frame_width >= fwfovea::kBits * fwfovea::kBlock &&
++                    frame_width < in_width && pic_h > 0 && pic_h < in_height;
++    if (on != fov_was_on) {
++      fov_was_on = on;
++      if (on) {
++        BOOST_LOG(info) << "[framewall] foveated: "sv << in_width << 'x' << in_height << " -> "sv << frame_width << 'x' << pic_h
++                        << " + "sv << strip << " rows, fovea "sv << r.fx << 'x' << r.fy;
++      } else {
++        BOOST_LOG(info) << "[framewall] foveation off"sv;
++      }
++    }
++    for (int p = 0; p < 2; p++) {
++      gl::ctx.UseProgram(program[p].handle());
++      gl::ctx.Uniform1i(fov_loc[p][0], on ? 1 : 0);
++    }
++    if (!on) {
++      return false;
++    }
++    const auto ax = fwfovea::axis(in_width, frame_width, r.fx, r.cx);
++    const auto ay = fwfovea::axis(in_height, pic_h, r.fy, r.cy);
++    const std::uint64_t bits = fwfovea::pack(r.cx, r.cy);
++    const float vx[4] = {float(ax.S), float(ax.D), float(ax.a), float(ax.F)};
++    const float vy[4] = {float(ay.S), float(ay.D), float(ay.a), float(ay.F)};
++    const float vd[4] = {float(ax.dl), float(ay.dl), float(frame_height), float(pic_h)};
++    const int vb[4] = {int(bits & 0xffffff), int((bits >> 24) & 0xffffff), 0, 0};
++    for (int p = 0; p < 2; p++) {
++      gl::ctx.UseProgram(program[p].handle());
++      gl::ctx.Uniform4fv(fov_loc[p][1], 1, vx);
++      gl::ctx.Uniform4fv(fov_loc[p][2], 1, vy);
++      gl::ctx.Uniform4fv(fov_loc[p][3], 1, vd);
++      gl::ctx.Uniform4iv(fov_loc[p][4], 1, vb);
++    }
++    return true;
++  }
++
+   int sws_t::convert_nv12(gl::frame_buf_t &fb) {
++    // Foveated: the warp fills the whole frame (no letterbox).
++    const bool warped = apply_fovea();
++    int full[4] = {0, 0, frame_width, frame_height};
++    auto swap_view = [this, &full]() {
++      std::swap(full[0], offsetX);
++      std::swap(full[1], offsetY);
++      std::swap(full[2], out_width);
++      std::swap(full[3], out_height);
++    };
++    if (warped) {
++      swap_view();
++    }
++    auto view_guard = util::fail_guard([&]() {
++      if (warped) {
++        swap_view();
++      }
++    });
++
+     gl::ctx.BindTexture(GL_TEXTURE_2D, loaded_texture);
+ 
+     std::array<GLenum, 2> attachments {
+diff --git a/src/platform/linux/graphics.h b/src/platform/linux/graphics.h
+index e6997854..db86a5ff 100644
+--- a/src/platform/linux/graphics.h
++++ b/src/platform/linux/graphics.h
+@@ -785,6 +785,16 @@ namespace egl {
+ 
+     // Store latest cursor for load_vram
+     std::uint64_t serial;  ///< Serial.
++
++    // framewall foveated streaming (NV12 only, see framewall_fovea.h)
++    int frame_width = 0;  ///< Full target frame width (out_width is the aspect-fitted part).
++    int frame_height = 0;  ///< Full target frame height.
++    std::array<std::array<int, 5>, 2> fov_loc {};  ///< fov_on, fov_x, fov_y, fov_d, fov_bits in the Y and UV programs.
++    bool fov_was_on = false;  ///< For logging the switch.
++    bool in_blank = false;  ///< blank() is drawing: no warp.
++
++    // Set the warp uniforms for this frame; true if the frame is warped.
++    bool apply_fovea();
+   };
+ 
+   /**
+diff --git a/src/video.cpp b/src/video.cpp
+index fb401621..e8942d33 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -38,6 +38,10 @@ extern "C" {
+ #include "video.h"
+ #include "video_capture_groups.h"
+ 
++#ifdef __linux__
++  #include "platform/linux/framewall_fovea.h"
++#endif
++
+ #ifdef _WIN32
+ extern "C" {
+   #include <libavutil/hwcontext_d3d11va.h>
+@@ -2758,6 +2762,14 @@ namespace video {
+       }
+     }
+ 
++#ifdef __linux__
++    // framewall foveation: the last captured image, re-converted when the fovea
++    // moves (a still desktop sends no new images).
++    std::shared_ptr<platf::img_t> last_img;
++    std::uint64_t fovea_gen = fwfovea::generation();
++    auto last_encode = std::chrono::steady_clock::now();
++#endif
++
+     while (true) {
+       bool requested_idr_frame = false;
+ 
+@@ -2780,15 +2792,39 @@ namespace video {
+ 
+       // Encode at a minimum FPS to avoid image quality issues with static content
+       if (!requested_idr_frame || images->peek()) {
+-        if (auto img = images->pop(max_frametime)) {
++#ifdef __linux__
++        // Foveated: wake often, to follow the eyes within a few ms.
++        const bool foveated = fwfovea::active();
++        const auto wait = foveated ? std::min<std::chrono::duration<double, std::milli>>(max_frametime, std::chrono::milliseconds(4)) : max_frametime;
++#else
++        const auto wait = max_frametime;
++#endif
++        if (auto img = images->pop(wait)) {
+           frame_timestamp = img->frame_timestamp;
+           if (session->convert(*img)) {
+             BOOST_LOG(error) << "Could not convert image"sv;
+             return;
+           }
++#ifdef __linux__
++          last_img = img;
++          fovea_gen = fwfovea::generation();
++#endif
+         } else if (!images->running()) {
+           break;
+         }
++#ifdef __linux__
++        else if (foveated && !shutdown_event->peek() && !reinit_event.peek()) {
++          if (const auto gen = fwfovea::generation(); gen != fovea_gen && last_img) {
++            fovea_gen = gen;
++            if (session->convert(*last_img)) {
++              BOOST_LOG(error) << "Could not convert image"sv;
++              return;
++            }
++          } else if (std::chrono::steady_clock::now() - last_encode < max_frametime) {
++            continue;  // nothing new yet: keep waiting (the minimum FPS still applies)
++          }
++        }
++#endif
+       }
+ 
+       // Break out of the encoding loop if any of the following are true:
+@@ -2801,6 +2837,11 @@ namespace video {
+       //
+       // Ensure that this check occurs as close as possible to the encode call to prevent packets
+       // in flight after encoder teardown.
++#ifdef __linux__
++      if (reinit_event.peek() || shutdown_event->peek()) {
++        last_img.reset();  // the capture side's reinit waits for every image to be let go
++      }
++#endif
+       if (shutdown_event->peek() || !images->running() || (reinit_event.peek() && frame_nr > 1)) {
+         break;
+       }
+@@ -2809,6 +2850,9 @@ namespace video {
+         BOOST_LOG(error) << "Could not encode video packet"sv;
+         return;
+       }
++#ifdef __linux__
++      last_encode = std::chrono::steady_clock::now();
++#endif
+ 
+       session->request_normal_frame();
+ 
+diff --git a/src_assets/linux/assets/shaders/opengl/ConvertUV.frag b/src_assets/linux/assets/shaders/opengl/ConvertUV.frag
+index 699535e3..772ebfca 100644
+--- a/src_assets/linux/assets/shaders/opengl/ConvertUV.frag
++++ b/src_assets/linux/assets/shaders/opengl/ConvertUV.frag
+@@ -2,6 +2,7 @@
+ 
+ #ifdef GL_ES
+ precision lowp float;
++precision highp int;
+ #endif
+ 
+ uniform sampler2D image;
+@@ -17,13 +18,62 @@ layout(shared) uniform ColorMatrix {
+ in vec3 uuv;
+ layout(location = 0) out vec2 color;
+ 
++// framewall foveated streaming (see src/platform/linux/framewall_fovea.h):
++// off unless fov_on == 1. Then each destination pixel samples the warped
++// source position, and rows from fov_d.w down are the metadata strip.
++uniform int fov_on;
++uniform highp vec4 fov_x;      // source size, picture size, fovea start, fovea size (pixels)
++uniform highp vec4 fov_y;
++uniform highp vec4 fov_d;      // picture pixels before the fovea (x, y), frame rows, picture rows
++uniform highp ivec4 fov_bits;  // strip bits 0-23 and 24-47
++
++highp float fov_src(highp float d, highp vec4 p, highp float dl) {
++  highp float dr = p.y - dl - p.w;
++  highp float sr = p.x - p.z - p.w;
++  if (d < dl) return dl > 0.0 ? d * p.z / dl : 0.0;
++  if (d < dl + p.w) return p.z + (d - dl);
++  return p.z + p.w + (dr > 0.0 ? (d - dl - p.w) * sr / dr : 0.0);
++}
++
++// Source pixels per destination pixel at d.
++highp float fov_step(highp float d, highp vec4 p, highp float dl) {
++  if (d < dl) return dl > 0.0 ? p.z / dl : 1.0;
++  if (d < dl + p.w) return 1.0;
++  highp float dr = p.y - dl - p.w;
++  return dr > 0.0 ? (p.x - p.z - p.w) / dr : 1.0;
++}
++
++vec3 fov_sample(highp vec2 d) {
++  highp vec2 size = vec2(fov_x.x, fov_y.x);
++  highp vec2 s = vec2(fov_src(d.x, fov_x, fov_d.x), fov_src(d.y, fov_y, fov_d.y));
++  highp vec2 st = vec2(fov_step(d.x, fov_x, fov_d.x), fov_step(d.y, fov_y, fov_d.y));
++  if (max(st.x, st.y) < 1.25) {
++    return texture(image, s / size).rgb;
++  }
++  // Squeezed: average four bilinear taps over the pixel's footprint.
++  highp vec2 o = st * 0.25;
++  return 0.25 * (texture(image, (s + vec2(-o.x, -o.y)) / size).rgb + texture(image, (s + vec2(o.x, -o.y)) / size).rgb +
++                 texture(image, (s + vec2(-o.x, o.y)) / size).rgb + texture(image, (s + vec2(o.x, o.y)) / size).rgb);
++}
++
+ //--------------------------------------------------------------------------------------
+ // Pixel Shader
+ //--------------------------------------------------------------------------------------
+ void main() {
+-  vec3 rgb_left  = texture(image, uuv.xz).rgb;
+-  vec3 rgb_right = texture(image, uuv.yz).rgb;
+-  vec3 rgb       = (rgb_left + rgb_right) * 0.5;
++  vec3 rgb;
++  if (fov_on == 1) {
++    // This chroma sample covers 2x2 picture pixels around c.
++    highp vec2 c = gl_FragCoord.xy * 2.0;
++    if (c.y >= fov_d.w) {  // the strip: neutral chroma
++      color = vec2(0.5, 0.5);
++      return;
++    }
++    rgb = (fov_sample(c + vec2(-0.5, -0.5)) + fov_sample(c + vec2(0.5, 0.5))) * 0.5;
++  } else {
++    vec3 rgb_left  = texture(image, uuv.xz).rgb;
++    vec3 rgb_right = texture(image, uuv.yz).rgb;
++    rgb            = (rgb_left + rgb_right) * 0.5;
++  }
+ 
+   float u = dot(color_vec_u.xyz, rgb) + color_vec_u.w;
+   float v = dot(color_vec_v.xyz, rgb) + color_vec_v.w;
+diff --git a/src_assets/linux/assets/shaders/opengl/ConvertY.frag b/src_assets/linux/assets/shaders/opengl/ConvertY.frag
+index 272e4cd4..490f4759 100644
+--- a/src_assets/linux/assets/shaders/opengl/ConvertY.frag
++++ b/src_assets/linux/assets/shaders/opengl/ConvertY.frag
+@@ -2,6 +2,7 @@
+ 
+ #ifdef GL_ES
+ precision lowp float;
++precision highp int;
+ #endif
+ 
+ uniform sampler2D image;
+@@ -17,9 +18,59 @@ layout(shared) uniform ColorMatrix {
+ in vec2 tex;
+ layout(location = 0) out float color;
+ 
++// framewall foveated streaming (see src/platform/linux/framewall_fovea.h):
++// off unless fov_on == 1. Then each destination pixel samples the warped
++// source position, and rows from fov_d.w down are the metadata strip.
++uniform int fov_on;
++uniform highp vec4 fov_x;      // source size, picture size, fovea start, fovea size (pixels)
++uniform highp vec4 fov_y;
++uniform highp vec4 fov_d;      // picture pixels before the fovea (x, y), frame rows, picture rows
++uniform highp ivec4 fov_bits;  // strip bits 0-23 and 24-47
++
++highp float fov_src(highp float d, highp vec4 p, highp float dl) {
++  highp float dr = p.y - dl - p.w;
++  highp float sr = p.x - p.z - p.w;
++  if (d < dl) return dl > 0.0 ? d * p.z / dl : 0.0;
++  if (d < dl + p.w) return p.z + (d - dl);
++  return p.z + p.w + (dr > 0.0 ? (d - dl - p.w) * sr / dr : 0.0);
++}
++
++// Source pixels per destination pixel at d.
++highp float fov_step(highp float d, highp vec4 p, highp float dl) {
++  if (d < dl) return dl > 0.0 ? p.z / dl : 1.0;
++  if (d < dl + p.w) return 1.0;
++  highp float dr = p.y - dl - p.w;
++  return dr > 0.0 ? (p.x - p.z - p.w) / dr : 1.0;
++}
++
++vec3 fov_sample(highp vec2 d) {
++  highp vec2 size = vec2(fov_x.x, fov_y.x);
++  highp vec2 s = vec2(fov_src(d.x, fov_x, fov_d.x), fov_src(d.y, fov_y, fov_d.y));
++  highp vec2 st = vec2(fov_step(d.x, fov_x, fov_d.x), fov_step(d.y, fov_y, fov_d.y));
++  if (max(st.x, st.y) < 1.25) {
++    return texture(image, s / size).rgb;
++  }
++  // Squeezed: average four bilinear taps over the pixel's footprint.
++  highp vec2 o = st * 0.25;
++  return 0.25 * (texture(image, (s + vec2(-o.x, -o.y)) / size).rgb + texture(image, (s + vec2(o.x, -o.y)) / size).rgb +
++                 texture(image, (s + vec2(-o.x, o.y)) / size).rgb + texture(image, (s + vec2(o.x, o.y)) / size).rgb);
++}
++
+ void main()
+ {
+-	vec3 rgb = texture(image, tex).rgb;
++	vec3 rgb;
++	if (fov_on == 1) {
++		highp vec2 d = gl_FragCoord.xy;  // row 0 = the top of the picture
++		if (d.y >= fov_d.w) {  // the strip: one bit per 16x16 block
++			int i = int(d.x) / 16;
++			int bit = i < 24 ? (fov_bits.x >> i) & 1 : (i < 48 ? (fov_bits.y >> (i - 24)) & 1 : 0);
++			color = bit == 1 ? 0.8 : 0.2;
++			return;
++		}
++		rgb = fov_sample(d);
++	} else {
++		rgb = texture(image, tex).rgb;
++	}
+ 	float y = dot(color_vec_y.xyz, rgb) + color_vec_y.w;
+ 
+ 	color = y * range_y.x + range_y.y;
+-- 
+2.56.1
+

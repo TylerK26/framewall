@@ -21,7 +21,10 @@
 // Both grips together open the menu (menu.h): passthrough, recenter, panels
 // facing you (FACE_HEAD), the
 // on-screen keyboard (keyboard.h; also B or Y while the laser is on), panel
-// size, stream info, quit.
+// size, foveated streaming, stream info, quit.
+//
+// Foveated streaming (FOVEATED=1, see fovea.h): a smaller stream, sharp where
+// you look (the Frame's eye tracking, else where your head points).
 //
 // Settings: ~/.config/framewall-vr.conf (KEY=VALUE, see framewall-vr.conf.example),
 // created on the first run. Panel sizes and placement apply as soon as the file
@@ -31,6 +34,7 @@
 // Copyright (C) 2026 framewall contributors. GPL-3.0-or-later.
 #include "audio.h"
 #include "control.h"
+#include "fovea.h"
 #include "keyboard.h"
 #include "layout.h"
 #include "log.h"
@@ -289,7 +293,12 @@ int main(int argc, char **argv) {
     Xr xr;
     if (!xr.init(err)) { fwlog("xr: %s", err.c_str()); return 1; }
     if (passthrough && !xr.passthrough_supported()) { fwlog("xr: this headset offers no passthrough"); passthrough = false; }
-    float hmd_hz = xr.refresh_rate();
+    // The rate the display actually runs at: the Frame reports its default
+    // (120 Hz) until frames start, then switches to SteamVR's setting.
+    const float reported_hz = xr.refresh_rate();
+    float hmd_hz = xr.measure_refresh_rate(1500);
+    fwlog("xr: display at %.1f Hz (reported %.0f Hz; offers %s)", hmd_hz, reported_hz, xr.refresh_rates().c_str());
+    if (!(hmd_hz > 1)) hmd_hz = reported_hz;
     if (!(hmd_hz > 1)) hmd_hz = 90;
 
     const NvApp *app = pick_app(apps, s.app, hmd_hz, err);
@@ -304,8 +313,14 @@ int main(int argc, char **argv) {
         fwlog("panel %zu \"%s\": stream %dx%d+%d+%d", i, wall.panels[i].name.c_str(), r.w, r.h, r.x, r.y);
     }
 
+    // Foveated: the stream is smaller than the wall (fovea.h).
+    const FoveaPlan fplan = s.foveated ? FoveaPlan::make(wall.width, wall.height, s.foveated_scale, s.fovea) : FoveaPlan{};
+    if (s.foveated && !fplan.on) fwlog("foveation: off, this wall is too small to gain from it");
+    const int stream_w = fplan.on ? fplan.w : wall.width, stream_h = fplan.on ? fplan.h_total : wall.height;
+
     WallRenderer renderer(xr);
     if (!renderer.init(wall.width, wall.height, err)) { fwlog("wall: %s", err.c_str()); return 1; }
+    renderer.set_fovea(fplan);
     Pointer pointer(xr);
     if (!pointer.init(err)) { fwlog("pointer: %s", err.c_str()); return 1; }
     Menu menu(xr);
@@ -317,8 +332,21 @@ int main(int argc, char **argv) {
     if (!keyboard.init(err)) { fwlog("keyboard: %s", err.c_str()); return 1; }
     // Absolute positions in the wall stream: Sunshine maps them onto the
     // captured region, so the PC's cursor lands under the laser's dot.
+    // Foveated, Sunshine maps the stream as if the whole wall were scaled
+    // into it (centred, whatever the warp): send that spot, in units of 1/k
+    // stream pixel for precision.
     const Pointer::Mouse mouse{
-        [&](int x, int y) { LiSendMousePositionEvent(short(x), short(y), short(wall.width), short(wall.height)); },
+        [&](int x, int y) {
+            if (!fplan.on) {
+                LiSendMousePositionEvent(short(x), short(y), short(wall.width), short(wall.height));
+                return;
+            }
+            const float sc = fplan.fit_scale();
+            const int k = std::max(1, 32767 / std::max(fplan.w, fplan.h_total));
+            const float sx = (float(x) + 0.5f) * sc + fplan.fit_x(), sy = (float(y) + 0.5f) * sc + fplan.fit_y();
+            LiSendMousePositionEvent(short(std::lround(sx * k)), short(std::lround(sy * k)), short(fplan.w * k),
+                                     short(fplan.h_total * k));
+        },
         [](bool right, bool down) {
             LiSendMouseButtonEvent(down ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, right ? BUTTON_RIGHT : BUTTON_LEFT);
         },
@@ -336,6 +364,12 @@ int main(int argc, char **argv) {
     uint64_t last_conf_check = 0;
     // The panel editor on the PC: Sunshine's port + 5 at the host's address.
     ControlLink editor(http->address(), http->http_port() + 5);
+    // Foveation requests: Sunshine's port + 6 (UDP).
+    std::unique_ptr<FoveaSender> fovea;
+    if (fplan.on) {
+        fovea = std::make_unique<FoveaSender>(fplan, http->address(), http->http_port() + 6);
+        fovea->update(false, 0, 0, now_ms());
+    }
     std::map<std::string, std::string> unsaved;  // editor changes not yet in the file
     uint64_t last_edit = 0;
     auto save_edits = [&] {
@@ -357,18 +391,19 @@ int main(int argc, char **argv) {
     }
     const bool resume = info.current_game == app->id;
     std::string rtsp;
-    if (!http->launch(resume, app->id, wall.width, wall.height, wall.hz, AUDIO_CONFIGURATION_STEREO, rikey, rikeyid, rtsp, err)) {
+    if (!http->launch(resume, app->id, stream_w, stream_h, wall.hz, AUDIO_CONFIGURATION_STEREO, rikey, rikeyid, rtsp, err)) {
         fwlog("host: %s failed: %s", resume ? "resume" : "launch", err.c_str());
         return 1;
     }
 
     STREAM_CONFIGURATION sc;
     LiInitializeStreamConfiguration(&sc);
-    sc.width = wall.width;
-    sc.height = wall.height;
+    sc.width = stream_w;
+    sc.height = stream_h;
     sc.fps = wall.hz;
-    // Moonlight uses ~80 Mbps for 4K60; scale by pixel rate, cap at 150 Mbps.
-    const double rate = double(wall.width) * wall.height * wall.hz / (3840.0 * 2160 * 60);
+    // Moonlight uses ~80 Mbps for 4K60; scale by pixel rate (the stream's:
+    // foveated streams need less), cap at 150 Mbps.
+    const double rate = double(stream_w) * stream_h * wall.hz / (3840.0 * 2160 * 60);
     sc.bitrate = s.bitrate_kbps > 0 ? s.bitrate_kbps : std::clamp(int(80000 * rate), 20000, 150000);
     sc.packetSize = 1392;
     sc.streamingRemotely = STREAM_CFG_AUTO;
@@ -484,6 +519,12 @@ int main(int argc, char **argv) {
             if (menu.is_open()) menu.close();
             else { menu.open(fs.predictedDisplayTime); last_info = 0; }
         }
+        if (fovea) {
+            int gx = 0, gy = 0;
+            const bool have = pointer.gaze(gx, gy);
+            fovea->update(have, gx, gy, now_ms());
+            renderer.set_requested_fovea(fovea->cx(), fovea->cy());
+        }
         // The gamepad: on change, and every 100 ms so Sunshine never thinks
         // it's gone quiet.
         if (!(pointer.pad() == sent_pad) || now_ms() - pad_sent_ms > 100) {
@@ -537,6 +578,13 @@ int main(int argc, char **argv) {
             }
             break;
         }
+        case Menu::Action::ToggleFoveated:
+            s.foveated = !s.foveated;
+            save_settings({{"FOVEATED", s.foveated ? "1" : "0"}});
+            conf_mtime = settings_mtime();  // our own write: no reload
+            fwlog("menu: foveated streaming %s from the next start", s.foveated ? "on" : "off");
+            last_info = 0;
+            break;
         case Menu::Action::Quit:
             fwlog("menu: quit");
             menu.close();
@@ -547,13 +595,20 @@ int main(int argc, char **argv) {
         }
         if (menu.is_open() && now_ms() - last_info > 500) {
             last_info = now_ms();
-            char l1[64], l2[64], l3[64], l4[64];
+            char l1[64], l2[64], l3[64], l4[64], l5[64];
             std::snprintf(l1, sizeof l1, "Wall %dx%d @ %d Hz", wall.width, wall.height, wall.hz);
+            if (fplan.on)
+                std::snprintf(l5, sizeof l5, "Foveated %dx%d: %s, %s", fplan.w, fplan.h_img,
+                              renderer.fovea_active() ? "on" : "waiting for host",
+                              pointer.gaze_from_eyes() ? "eyes" : "head");
+            else
+                std::snprintf(l5, sizeof l5, "Not foveated");
             std::snprintf(l2, sizeof l2, "Video %.0f fps, headset %.0f fps", stats.last.shown, stats.last.fps);
             std::snprintf(l3, sizeof l3, "Decoded->wall %.1f ms, missed %llu", stats.last.latency,
                           (unsigned long long)stats.last.missed);
             std::snprintf(l4, sizeof l4, "Network %s, %d Mbps", g_poor ? "POOR (packet loss)" : "ok", sc.bitrate / 1000);
-            menu.set_state(passthrough, s.place.face_head, keyboard.is_open(), s.size, {l1, l2, l3, l4});
+            menu.set_state(passthrough, s.place.face_head, keyboard.is_open(), s.size, s.foveated, fplan.on,
+                           {l1, l2, l3, l4, l5});
         }
         menu.prepare();
         keyboard.prepare();

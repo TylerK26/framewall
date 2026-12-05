@@ -11,6 +11,9 @@
 #   0002  SUNSHINE_CAPTURE_GPU_VENDOR: framewall tells Sunshine which GPU KWin
 #         draws on, so NVENC reads KWin's frames straight from the NVIDIA GPU
 #         on a hybrid laptop in discrete mode too.
+#   0003  Foveated streaming: with SUNSHINE_FOVEATION_PORT set, framewall-vr's
+#         gaze requests (UDP) make the converter warp the wall into a smaller
+#         stream, full resolution where you look (see vr/src/fovea.h).
 #
 # NVENC (NVIDIA's encoder) needs CUDA: it's built in when the CUDA toolkit is
 # installed (nvcc in PATH or /opt/cuda), unless --no-cuda. framewall's host
@@ -88,7 +91,14 @@ cmake -S . -B build -G Ninja -Wno-dev \
     -D SUNSHINE_ENABLE_DRM=ON -D SUNSHINE_ENABLE_PORTAL=ON -D SUNSHINE_ENABLE_TRAY=ON \
     -D SUNSHINE_ENABLE_VAAPI=ON -D SUNSHINE_ENABLE_VULKAN=ON -D SUNSHINE_ENABLE_WAYLAND=ON \
     -D SUNSHINE_ENABLE_X11=ON -D SUNSHINE_PUBLISHER_NAME=framewall
-cmake --build build -j "$(nproc)"
+# Up to one job per 2 GiB of available memory (each C++ job can take 1-2 GiB;
+# all cores at once has run 16 GB machines out of memory), at least one.
+mem_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+jobs=$(( mem_kib / (2 * 1024 * 1024) ))
+(( jobs > $(nproc) )) && jobs=$(nproc)
+(( jobs < 1 )) && jobs=1
+echo "build: $jobs parallel jobs ($(( mem_kib / 1024 / 1024 )) GiB available)"
+cmake --build build -j "$jobs"
 
 # Install into a staging dir and copy only the prefix: the full install also
 # writes system files (udev rules, systemd units) that the regular Sunshine

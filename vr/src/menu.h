@@ -2,7 +2,7 @@
 // front of you, used with the lasers (trigger or bumper picks).
 //
 //   Passthrough on/off · Recenter panels · Panels face you on/off · Keyboard show/hide ·
-//   Panels smaller / bigger ·
+//   Panels smaller / bigger · Foveated streaming on/off (from the next start) ·
 //   Quit framewall (pull twice) · Close · stream info
 //
 // Drawn with SDL's software renderer and built-in 8x8 font into an image,
@@ -22,7 +22,7 @@ struct SDL_Renderer;
 
 class Menu {
 public:
-    enum class Action { None, TogglePassthrough, Recenter, ToggleFaceHead, ToggleKeyboard, Smaller, Bigger, Quit, Close };
+    enum class Action { None, TogglePassthrough, Recenter, ToggleFaceHead, ToggleKeyboard, Smaller, Bigger, ToggleFoveated, Quit, Close };
 
     explicit Menu(Xr &xr) : xr_(xr) {}
     ~Menu();
@@ -44,7 +44,9 @@ public:
     Action take_action();
 
     // What the rows show.
-    void set_state(bool passthrough, bool face_head, bool keyboard, float size, const std::vector<std::string> &info);
+    // `foveated`: the setting; `foveated_now`: this session's stream.
+    void set_state(bool passthrough, bool face_head, bool keyboard, float size, bool foveated, bool foveated_now,
+                   const std::vector<std::string> &info);
 
     // Redraws and uploads the image if something changed. Before the frame's
     // begin/end (it takes xr.queue_mu).
@@ -68,7 +70,7 @@ private:
     uint64_t quit_armed_ms_ = 0;
     Action pending_ = Action::None;
 
-    bool passthrough_ = false, face_head_ = false, keyboard_ = false;
+    bool passthrough_ = false, face_head_ = false, keyboard_ = false, foveated_ = false, foveated_now_ = false;
     float size_ = 1;
     std::vector<std::string> info_;
 

@@ -89,6 +89,9 @@ void load_settings(Settings &s) {
         else if (k == "AUDIO") s.audio = v != "0";
         else if (k == "QUIT_ON_EXIT") s.quit_on_exit = v != "0";
         else if (k == "PASSTHROUGH") s.passthrough = v == "1";
+        else if (k == "FOVEATED") s.foveated = v == "1";
+        else if (k == "FOVEATED_SCALE") { const float f = std::strtof(v.c_str(), nullptr); if (f >= 0.3f && f <= 1) s.foveated_scale = f; else fwlog("settings: ignoring %s=%s", k.c_str(), v.c_str()); }
+        else if (k == "FOVEA") { const float f = std::strtof(v.c_str(), nullptr); if (f >= 0.2f && f <= 0.8f) s.fovea = f; else fwlog("settings: ignoring %s=%s", k.c_str(), v.c_str()); }
         else if (k == "SIZE" || k == "DISTANCE" || k == "HEIGHT" || k == "GAP" || k == "FACE_HEAD" || ends_with(k, "_SIZE")) {
             if (!set_panel_setting(s, k, v)) fwlog("settings: ignoring %s=%s", k.c_str(), v.c_str());
         } else if (!k.empty()) fwlog("settings: unknown key %s", k.c_str());

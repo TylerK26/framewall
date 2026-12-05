@@ -35,6 +35,13 @@ public:
     // Display refresh rate (Hz), and a request to change it (only what
     // SteamVR's settings allow for this app is accepted).
     float refresh_rate() const;
+    // The display's real rate, from the first frames' display period (the
+    // Frame reports its default rate before frames start, then switches to
+    // SteamVR's setting). Submits empty frames for up to `max_ms`; 0 if the
+    // session didn't start.
+    float measure_refresh_rate(int max_ms);
+    // The rates the headset offers, for the log ("" if unknown).
+    std::string refresh_rates() const;
     void request_refresh_rate(float hz);
 
     bool passthrough_supported() const { return alpha_blend_; }
@@ -63,6 +70,7 @@ public:
     XrSpace space = XR_NULL_HANDLE;  // where everything is placed: LOCAL, or recentred from it
     int64_t color_format = 0;        // sRGB RGBA swapchain format
     bool frame_controller = false;   // XR_VALVE_frame_controller_interaction enabled
+    bool eye_gaze = false;           // XR_EXT_eye_gaze_interaction enabled and supported
 
     VkInstance vk_instance = VK_NULL_HANDLE;
     VkPhysicalDevice vk_phys = VK_NULL_HANDLE;

@@ -52,6 +52,7 @@ add_executable(framewall-vr
   src/main.cpp
   src/audio.cpp
   src/control.cpp
+  src/fovea.cpp
   src/layout.cpp
   src/keyboard.cpp
   src/menu.cpp

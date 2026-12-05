@@ -41,8 +41,43 @@ Pointer::~Pointer() {
     for (auto &h : hands_)
         if (h.aim) xrDestroySpace(h.aim);
     if (view_) xrDestroySpace(view_);
+    if (gaze_space_) xrDestroySpace(gaze_space_);
     if (set_) xrDestroyActionSet(set_);
 }
+
+namespace {
+
+// Where a ray meets the panels: the panel (or -1) and u, v (0..1 from its
+// top left). Each panel's cylinder is hit-tested in its own frame.
+int hit_panels(XrVector3f origin, XrVector3f direction, const std::vector<PanelPose> &poses,
+               const std::vector<XrPosef> &cylinders, size_t count, float radius, float &u, float &v) {
+    int panel = -1;
+    float best = 1e9f;
+    for (size_t i = 0; i < count && i < poses.size() && i < cylinders.size(); i++) {
+        const XrPosef &cp = cylinders[i];
+        const XrQuaternionf inv = conjugate(cp.orientation);
+        const XrVector3f o = rotate(inv, origin - cp.position), dir = rotate(inv, direction);
+        const float a = dir.x * dir.x + dir.z * dir.z;
+        const float b = 2 * (o.x * dir.x + o.z * dir.z);
+        const float c = o.x * o.x + o.z * o.z - radius * radius;
+        const float disc = b * b - 4 * a * c;
+        if (a < 1e-6f || disc < 0) continue;
+        const float half = poses[i].width_m / radius / 2;
+        for (const float tt : {(-b - std::sqrt(disc)) / (2 * a), (-b + std::sqrt(disc)) / (2 * a)}) {
+            if (tt <= 0 || tt >= best) continue;
+            const XrVector3f p = o + dir * tt;
+            const float ang = std::atan2(p.x, -p.z);
+            if (std::fabs(ang) > half || std::fabs(p.y) > poses[i].height_m / 2) continue;
+            best = tt;
+            panel = int(i);
+            u = (ang + half) / (2 * half);
+            v = (poses[i].height_m / 2 - p.y) / poses[i].height_m;
+        }
+    }
+    return panel;
+}
+
+}  // namespace
 
 bool Pointer::init(std::string &err) {
     return make_actions(err) && make_images(err);
@@ -156,6 +191,29 @@ bool Pointer::make_actions(std::string &err) {
         ci.subactionPath = hands_[i].path;
         ci.poseInActionSpace.orientation.w = 1;
         if (XR_FAILED(xrCreateActionSpace(xr_.session, &ci, &hands_[i].aim))) { err = "aim space"; return false; }
+    }
+    // Eye gaze: a pose action on its own profile (no hands).
+    if (xr_.eye_gaze) {
+        XrActionCreateInfo gci{XR_TYPE_ACTION_CREATE_INFO};
+        std::strcpy(gci.actionName, "eye_gaze");
+        std::strcpy(gci.localizedActionName, "Eye gaze (foveated streaming)");
+        gci.actionType = XR_ACTION_TYPE_POSE_INPUT;
+        XrPath prof, path;
+        if (XR_SUCCEEDED(xrCreateAction(set_, &gci, &gaze_)) &&
+            XR_SUCCEEDED(xrStringToPath(xr_.instance, "/interaction_profiles/ext/eye_gaze_interaction", &prof)) &&
+            XR_SUCCEEDED(xrStringToPath(xr_.instance, "/user/eyes_ext/input/gaze_ext/pose", &path))) {
+            XrActionSuggestedBinding b{gaze_, path};
+            XrInteractionProfileSuggestedBinding s{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+            s.interactionProfile = prof;
+            s.countSuggestedBindings = 1;
+            s.suggestedBindings = &b;
+            const XrResult gr = xrSuggestInteractionProfileBindings(xr_.instance, &s);
+            fwlog("pointer: eye gaze binding %s", XR_SUCCEEDED(gr) ? "accepted" : xr_result_name(xr_.instance, gr).c_str());
+            XrActionSpaceCreateInfo sci{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+            sci.action = gaze_;
+            sci.poseInActionSpace.orientation.w = 1;
+            if (XR_FAILED(gr) || XR_FAILED(xrCreateActionSpace(xr_.session, &sci, &gaze_space_))) gaze_space_ = XR_NULL_HANDLE;
+        }
     }
     XrReferenceSpaceCreateInfo vci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
     vci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
@@ -310,6 +368,39 @@ bool Pointer::update(XrTime t, const std::vector<PanelPose> &poses, const std::v
     XrSpaceLocation hl{XR_TYPE_SPACE_LOCATION};
     if (view_ && XR_SUCCEEDED(xrLocateSpace(view_, xr_.space, t, &hl)) && (hl.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT))
         head_ = hl.pose.position;
+
+    // Gaze, for foveated streaming: the eyes if tracked, else the head's forward.
+    {
+        XrSpaceLocation gl{XR_TYPE_SPACE_LOCATION};
+        constexpr XrSpaceLocationFlags ok = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+        bool eyes = false;
+        XrPosef ray{};
+        if (gaze_space_) {
+            XrActionStatePose ps{XR_TYPE_ACTION_STATE_POSE};
+            XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+            gi.action = gaze_;
+            eyes = XR_SUCCEEDED(xrGetActionStatePose(xr_.session, &gi, &ps)) && ps.isActive &&
+                   XR_SUCCEEDED(xrLocateSpace(gaze_space_, xr_.space, t, &gl)) && (gl.locationFlags & ok) == ok;
+            if (eyes) ray = gl.pose;
+        }
+        bool have = eyes;
+        if (!have && (hl.locationFlags & ok) == ok) { ray = hl.pose; have = true; }
+        if (have) {
+            float gu = 0, gv = 0;
+            const int p = hit_panels(ray.position, normalize(rotate(ray.orientation, {0, 0, -1})), poses, cylinders,
+                                     regions.size(), radius, gu, gv);
+            if (p >= 0) {
+                const Rect &r = regions[size_t(p)];
+                gaze_x_ = r.x + std::clamp(int(gu * r.w), 0, r.w - 1);
+                gaze_y_ = r.y + std::clamp(int(gv * r.h), 0, r.h - 1);
+            }
+        }
+        if (eyes != gaze_eyes_ || !gaze_logged_ms_) {
+            gaze_eyes_ = eyes;
+            gaze_logged_ms_ = now;
+            fwlog("gaze: %s", eyes ? "eye tracking" : gaze_space_ ? "eyes not tracked, using head direction" : "head direction");
+        }
+    }
     auto latch = [&] {
         for (int i = 0; i < 2; i++) hands_[i].left = left_now[i], hands_[i].right = right_now[i];
     };

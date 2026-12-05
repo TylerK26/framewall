@@ -11,7 +11,7 @@
 
 namespace {
 
-constexpr int kW = 640, kH = 736;       // pixels
+constexpr int kW = 640, kH = 834;       // pixels
 constexpr float kWidthM = 0.44f;        // m
 constexpr float kDistance = 0.65f;      // m in front of the head
 constexpr float kDrop = 0.12f;          // m below eye level
@@ -54,6 +54,8 @@ bool Menu::init(std::string &err) {
     y += step;
     buttons_.push_back({x0, y, 130, h, Action::Smaller});
     buttons_.push_back({x0 + w - 130, y, 130, h, Action::Bigger});
+    y += step;
+    buttons_.push_back({x0, y, w, h, Action::ToggleFoveated});
     y += step;
     buttons_.push_back({x0, y, w, h, Action::Quit});
     y += step;
@@ -159,10 +161,13 @@ Menu::Action Menu::take_action() {
     return a;
 }
 
-void Menu::set_state(bool passthrough, bool face_head, bool keyboard, float size, const std::vector<std::string> &info) {
+void Menu::set_state(bool passthrough, bool face_head, bool keyboard, float size, bool foveated, bool foveated_now,
+                     const std::vector<std::string> &info) {
     if (passthrough != passthrough_ || face_head != face_head_ || keyboard != keyboard_ || std::fabs(size - size_) > 1e-4f ||
-        info != info_)
+        foveated != foveated_ || foveated_now != foveated_now_ || info != info_)
         dirty_ = true;
+    foveated_ = foveated;
+    foveated_now_ = foveated_now;
     passthrough_ = passthrough;
     face_head_ = face_head;
     keyboard_ = keyboard;
@@ -208,6 +213,10 @@ void Menu::draw() {
         case Action::ToggleKeyboard: text(keyboard_ ? "Hide keyboard" : "Show keyboard", b.x, ty, b.w, 3, 235); break;
         case Action::Smaller: text("-", b.x, ty, b.w, 3, 235); break;
         case Action::Bigger: text("+", b.x, ty, b.w, 3, 235); break;
+        case Action::ToggleFoveated:
+            if (foveated_ == foveated_now_) text(foveated_ ? "Foveated: ON" : "Foveated: OFF", b.x, ty, b.w, 3, 235);
+            else text(foveated_ ? "Foveated: ON next start" : "Foveated: OFF next start", b.x, ty, b.w, 3, 235);
+            break;
         case Action::Quit: text(armed ? "Pull again to quit" : "Quit framewall", b.x, ty, b.w, 3, 235); break;
         case Action::Close: text("Close menu", b.x, ty, b.w, 3, 235); break;
         default: break;

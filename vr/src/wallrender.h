@@ -14,6 +14,7 @@
 // Copyright (C) 2026 framewall contributors. GPL-3.0-or-later.
 #pragma once
 
+#include "fovea.h"
 #include "layout.h"
 #include "video.h"
 #include "xr.h"
@@ -30,8 +31,16 @@ public:
     explicit WallRenderer(Xr &xr) : xr_(xr) {}
     ~WallRenderer();
 
-    // `width` x `height`: the stream size.
+    // `width` x `height`: the wall size (the stream's, unless foveated).
     bool init(int width, int height, std::string &err);
+
+    // Foveated streaming (before start()): the stream is `plan`'s, warped;
+    // each frame's warp is read from its strip.
+    void set_fovea(const FoveaPlan &plan) { fovea_ = plan; }
+    // Whether the frames on the wall are foveated (the host is doing it).
+    bool fovea_active() const { return fovea_seen_.load(); }
+    // The fovea last asked for, used only if the strip can't be read.
+    void set_requested_fovea(int cx, int cy) { requested_cx_ = cx; requested_cy_ = cy; }
 
     // Starts converting `video`'s frames as they are decoded; stop() before
     // `video` goes away.
@@ -57,7 +66,15 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
         VkDescriptorSet set = VK_NULL_HANDLE;
+        int map_fd = -1;                  // foveation: the buffer, mapped to read the strip
+        const uint8_t *map = nullptr;
+        size_t map_len = 0;
     };
+    // Wall pixel -> decoder texture coordinate, for wall.frag.
+    struct Push {
+        float ax[4], ay[4], dl[2], inv_tex[2], maxd[2];
+    };
+    Push push_for(int idx);
 
     bool make_conversion(std::string &err);
     bool make_pipeline(std::string &err);
@@ -100,6 +117,13 @@ private:
     XrCompositionLayerProjection proj_{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView proj_views_[2];
     std::vector<XrCompositionLayerCylinderKHR> cylinders_;
+
+    FoveaPlan fovea_;
+    std::atomic<bool> fovea_seen_{false};  // the last frame had a valid strip
+    bool fovea_logged_ = false, fovea_was_ = false;
+    int fovea_cx_ = -1, fovea_cy_ = -1;     // the last good strip's centre
+    bool map_warned_ = false;
+    std::atomic<int> requested_cx_{-1}, requested_cy_{-1};
 
     std::mutex stats_mu_;
     Stats stats_;

@@ -5,8 +5,14 @@
 
 #include <drm_fourcc.h>
 
+#include <linux/dma-buf.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstring>
 #include <unistd.h>
 
 namespace {
@@ -185,7 +191,7 @@ bool WallRenderer::make_pipeline(std::string &err) {
         wall_fbs_.push_back(f);
     }
 
-    VkPushConstantRange pc{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(float) * 2};
+    VkPushConstantRange pc{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1;
     pli.pSetLayouts = &dsl_;
@@ -303,6 +309,22 @@ bool WallRenderer::import(const DecodedBuffers &b, std::string &err) {
         Imported &im = imports_[i];
         int fd = b.fds[i];
         bufs_.fds[i] = -1;  // ours now: closed by Vulkan or below
+        // Foveation reads each frame's strip on the CPU: map a copy of the
+        // fd (Vulkan takes the original).
+        if (fovea_.on) {
+            const off_t len = lseek(fd, 0, SEEK_END);
+            const int mfd = len > 0 ? dup(fd) : -1;
+            void *p = mfd >= 0 ? mmap(nullptr, size_t(len), PROT_READ, MAP_SHARED, mfd, 0) : MAP_FAILED;
+            if (p != MAP_FAILED) {
+                im.map_fd = mfd;
+                im.map = static_cast<const uint8_t *>(p);
+                im.map_len = size_t(len);
+            } else {
+                if (mfd >= 0) close(mfd);
+                if (!map_warned_) fwlog("wall: can't map the decoder's buffers (%s): foveated frames will be drawn with the requested fovea", std::strerror(errno));
+                map_warned_ = true;
+            }
+        }
         VkSubresourceLayout planes[2] = {};
         planes[0].offset = 0;
         planes[0].rowPitch = VkDeviceSize(b.stride);
@@ -382,6 +404,8 @@ void WallRenderer::drop_imports() {
         if (im.view) vkDestroyImageView(d, im.view, nullptr);
         if (im.image) vkDestroyImage(d, im.image, nullptr);
         if (im.memory) vkFreeMemory(d, im.memory, nullptr);
+        if (im.map) munmap(const_cast<uint8_t *>(im.map), im.map_len);
+        if (im.map_fd >= 0) close(im.map_fd);
     }
     imports_.clear();
     for (int fd : bufs_.fds)
@@ -480,9 +504,8 @@ bool WallRenderer::convert(VideoPipeline &video, int idx, uint64_t gen, std::chr
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &im.set, 0, nullptr);
     // Wall pixel -> decoder texture coordinate (the decoder's buffer has
     // padding rows below the picture).
-    const float pc[2] = {float(bufs_.width) / float(width_) / float(bufs_.width),
-                         float(bufs_.height) / float(height_) / float(bufs_.alloc_height)};
-    vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
+    const Push pc = push_for(idx);
+    vkCmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
     vkCmdDraw(cmd_, 3, 1, 0, 0);
     vkCmdEndRenderPass(cmd_);
 
@@ -530,6 +553,84 @@ bool WallRenderer::convert(VideoPipeline &video, int idx, uint64_t gen, std::chr
         stats_.latency_sum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decoded_at).count();
     }
     return true;
+}
+
+WallRenderer::Push WallRenderer::push_for(int idx) {
+    Push p{};
+    const float bw = float(bufs_.width), bh = float(bufs_.height);
+    p.inv_tex[0] = 1 / bw;
+    p.inv_tex[1] = 1 / float(bufs_.alloc_height);
+    // A plain scale: the whole stream is the wall.
+    auto plain = [&](float *a, float S, float D, float &dl, float off) {
+        a[0] = S;
+        a[1] = off + D;
+        a[2] = a[3] = 0;
+        dl = off;
+    };
+    plain(p.ax, float(width_), bw, p.dl[0], 0);
+    plain(p.ay, float(height_), bh, p.dl[1], 0);
+    p.maxd[0] = bw - 0.5f;
+    p.maxd[1] = bh - 0.5f;
+    if (!fovea_.on) return p;
+    // The decoder may report a few padding rows (or columns) more than the
+    // stream asked for (the iris decoder rounds the height up to 32): the
+    // picture and its strip are still at the top left.
+    if (bufs_.width < fovea_.w || bufs_.height < fovea_.h_total) {
+        if (!fovea_logged_) {
+            fwlog("wall: foveation: the stream is %dx%d, smaller than the %dx%d asked for; drawing it as is", bufs_.width,
+                  bufs_.height, fovea_.w, fovea_.h_total);
+            fovea_logged_ = true;
+        }
+        return p;
+    }
+    if (!fovea_logged_ && (bufs_.width != fovea_.w || bufs_.height != fovea_.h_total)) {
+        fwlog("wall: foveation: decoded %dx%d for the %dx%d stream (padding ignored)", bufs_.width, bufs_.height,
+              fovea_.w, fovea_.h_total);
+        fovea_logged_ = true;
+    }
+    p.maxd[0] = float(fovea_.w) - 0.5f;
+    p.maxd[1] = float(fovea_.h_total) - 0.5f;
+    // This frame's fovea, from its strip.
+    const Imported &im = imports_[size_t(idx)];
+    bool good = false;
+    int cx = 0, cy = 0;
+    const size_t row = size_t(fovea_.h_img + fwfovea::kStripRows / 2) * size_t(bufs_.stride);
+    if (im.map && row + size_t(fwfovea::kBits * fwfovea::kBlock) <= im.map_len) {
+        dma_buf_sync sync{DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+        ioctl(im.map_fd, DMA_BUF_IOCTL_SYNC, &sync);
+        good = fovea_read_strip(im.map + row, cx, cy);
+        sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+        ioctl(im.map_fd, DMA_BUF_IOCTL_SYNC, &sync);
+    } else if (!im.map) {
+        // Can't read the strip: trust that the host uses what we asked for.
+        cx = requested_cx_;
+        cy = requested_cy_;
+        good = cx >= 0;
+    }
+    if (good) {
+        fovea_cx_ = cx;
+        fovea_cy_ = cy;
+    }
+    if (good != fovea_was_) {
+        fovea_was_ = good;
+        if (good) fwlog("wall: foveated frames from the host (fovea at %d,%d)", cx, cy);
+        else fwlog("wall: unwarped frames from the host (no foveation strip)");
+    }
+    fovea_seen_ = good;
+    if (!good) {
+        // The host scaled the whole wall into the stream, letterboxed.
+        const float s = fovea_.fit_scale();
+        plain(p.ax, float(fovea_.W), s * float(fovea_.W), p.dl[0], fovea_.fit_x());
+        plain(p.ay, float(fovea_.H), s * float(fovea_.H), p.dl[1], fovea_.fit_y());
+        return p;
+    }
+    const fwfovea::Axis x = fovea_.axis_x(fovea_cx_), y = fovea_.axis_y(fovea_cy_);
+    p.ax[0] = float(x.S), p.ax[1] = float(x.D), p.ax[2] = float(x.a), p.ax[3] = float(x.F);
+    p.ay[0] = float(y.S), p.ay[1] = float(y.D), p.ay[2] = float(y.a), p.ay[3] = float(y.F);
+    p.dl[0] = float(x.dl);
+    p.dl[1] = float(y.dl);
+    p.maxd[1] = float(fovea_.h_img) - 0.5f;  // the strip is below
+    return p;
 }
 
 void WallRenderer::layers(XrTime display_time, bool passthrough, const std::vector<PanelPose> &poses,

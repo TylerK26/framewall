@@ -3,8 +3,11 @@
 
 #include "log.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -56,11 +59,14 @@ bool Xr::init(std::string &err) {
             if (!std::strcmp(p.extensionName, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME)) cyl = true;
             if (!std::strcmp(p.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) have_refresh_ = true;
             if (!std::strcmp(p.extensionName, "XR_VALVE_frame_controller_interaction")) frame_controller = true;
+            if (!std::strcmp(p.extensionName, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME)) eye_gaze = true;
         }
         if (!vk2 || !cyl) { err = "the OpenXR runtime lacks Vulkan or cylinder layer support"; return false; }
         if (have_refresh_) exts.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
         // The Steam Frame controller's own interaction profile.
         if (frame_controller) exts.push_back("XR_VALVE_frame_controller_interaction");
+        // Where the eyes look, for foveated streaming (fovea.h).
+        if (eye_gaze) exts.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
     }
     XrInstanceCreateInfo ici{XR_TYPE_INSTANCE_CREATE_INFO};
     std::snprintf(ici.applicationInfo.applicationName, XR_MAX_APPLICATION_NAME_SIZE, "framewall");
@@ -73,6 +79,13 @@ bool Xr::init(std::string &err) {
     XrSystemGetInfo sgi{XR_TYPE_SYSTEM_GET_INFO};
     sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     if (XR_FAILED(r = xrGetSystem(instance, &sgi, &system))) return fail("no headset", r);
+    if (eye_gaze) {
+        XrSystemEyeGazeInteractionPropertiesEXT eg{XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
+        XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
+        sp.next = &eg;
+        eye_gaze = XR_SUCCEEDED(xrGetSystemProperties(instance, system, &sp)) && eg.supportsEyeGazeInteraction;
+        fwlog("xr: eye tracking %s", eye_gaze ? "available" : "offered but not supported by this headset");
+    }
     {
         uint32_t n = 0;
         xrEnumerateEnvironmentBlendModes(instance, system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &n, nullptr);
@@ -227,6 +240,49 @@ float Xr::refresh_rate() const {
         if (get) get(session, &hz);
     }
     return hz;
+}
+
+float Xr::measure_refresh_rate(int max_ms) {
+    using clk = std::chrono::steady_clock;
+    const auto end = clk::now() + std::chrono::milliseconds(max_ms);
+    XrDuration last = 0;
+    int same = 0;
+    while (clk::now() < end && poll()) {
+        if (!running()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+        XrFrameState fs{XR_TYPE_FRAME_STATE};
+        if (XR_FAILED(xrWaitFrame(session, nullptr, &fs))) break;
+        {
+            std::lock_guard<std::mutex> lk(queue_mu);
+            xrBeginFrame(session, nullptr);
+            XrFrameEndInfo fe{XR_TYPE_FRAME_END_INFO};
+            fe.displayTime = fs.predictedDisplayTime;
+            fe.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+            xrEndFrame(session, &fe);
+        }
+        // Settled: the same period for 30 frames in a row.
+        if (fs.predictedDisplayPeriod > 0 && fs.predictedDisplayPeriod == last) {
+            if (++same >= 30) break;
+        } else {
+            same = 0;
+        }
+        last = fs.predictedDisplayPeriod;
+    }
+    return last > 0 ? float(1e9 / double(last)) : 0.0f;
+}
+
+std::string Xr::refresh_rates() const {
+    if (!have_refresh_) return "";
+    auto en = proc<PFN_xrEnumerateDisplayRefreshRatesFB>("xrEnumerateDisplayRefreshRatesFB");
+    uint32_t n = 0;
+    if (!en || XR_FAILED(en(session, 0, &n, nullptr)) || !n) return "";
+    std::vector<float> r(n);
+    if (XR_FAILED(en(session, n, &n, r.data()))) return "";
+    std::string out;
+    for (uint32_t i = 0; i < n; i++) out += (i ? ", " : "") + std::to_string(int(std::lround(r[i])));
+    return out;
 }
 
 void Xr::request_refresh_rate(float hz) {

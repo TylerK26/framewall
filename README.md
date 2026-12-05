@@ -43,6 +43,12 @@ Built for the **Steam Frame**, with a KDE Plasma laptop or desktop as the host.
   The panels are OpenXR cylinder layers, which SteamVR composites itself.
 - **Panel editor** (`host/framewall-panels`): a small window on the PC with
   sliders for the panels' sizes and placement, applied live in the headset.
+- **Foveated streaming** (optional, `FOVEATED=1` on the headset): the host
+  sends a smaller stream than the wall, warped so the spot you look at keeps
+  full resolution and the rest is squeezed (`sunshine/0003-*.patch`). The
+  headset sends where you look (the Frame's eye tracking, else your head
+  direction) to Sunshine's port + 6 (UDP) and undoes each frame's warp as it
+  draws the wall, reading the fovea position from a strip under the picture.
 
 ## Requirements
 
@@ -256,7 +262,17 @@ with simulated screens only.
 Headset (`~/.config/framewall-vr.conf`): `SIZE`, `SCREENS_SIZE`,
 `VIRTUAL1_SIZE`, `VIRTUAL2_SIZE`, ..., `DISTANCE`, `HEIGHT`, `GAP`,
 `FACE_HEAD` (applied live; `FACE_HEAD` is also in the menu), `PASSTHROUGH` (also in the menu), and `APP`, `BITRATE_KBPS`, `AUDIO`,
-`HOST`, `QUIT_ON_EXIT` (applied on the next start).
+`HOST`, `QUIT_ON_EXIT`, `FOVEATED`, `FOVEATED_SCALE`, `FOVEA` (applied on the next start; `FOVEATED` is also in the menu).
+
+**Foveated streaming** (`FOVEATED=1`): the stream is `FOVEATED_SCALE` of the
+wall per side (0.7 = about half the pixels, so half the encoding work and
+Wi-Fi traffic at the same quality), with the middle `FOVEA` of it (per side)
+at full resolution where you look; the rest of the wall is squeezed into what
+is left (by 1.9x with the defaults, about what the headset's display shows
+anyway at normal panel sizes). The menu shows whether the host is foveating
+and whether it follows your eyes or your head. Needs the host's Sunshine built
+with patch 0003; an older host still works, just less sharp (the whole wall
+scaled into the smaller stream).
 
 ## Tips
 

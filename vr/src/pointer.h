@@ -78,6 +78,17 @@ public:
     // Appends the ray(s) and dot, valid until the next call.
     void layers(std::vector<XrCompositionLayerBaseHeader *> &out);
 
+    // Where you look on the wall as of the last update(), in stream pixels
+    // (the eyes if the headset tracks them, else straight ahead of the head).
+    // False until you've looked at a panel.
+    bool gaze(int &x, int &y) const {
+        if (gaze_x_ < 0) return false;
+        x = gaze_x_;
+        y = gaze_y_;
+        return true;
+    }
+    bool gaze_from_eyes() const { return gaze_eyes_; }
+
 private:
     struct Hand {
         XrPath path = XR_NULL_PATH;
@@ -112,6 +123,11 @@ private:
     uint64_t rumble_sent_ms_[2] = {0, 0};
     XrSpace view_ = XR_NULL_HANDLE;
     Hand hands_[2];
+    XrAction gaze_ = XR_NULL_HANDLE;  // eye gaze (XR_EXT_eye_gaze_interaction), if the headset has it
+    XrSpace gaze_space_ = XR_NULL_HANDLE;
+    int gaze_x_ = -1, gaze_y_ = -1;
+    bool gaze_eyes_ = false;
+    uint64_t gaze_logged_ms_ = 0;
 
     int laser_ = -1;              // hand with the laser, -1 = off
     bool held_[2] = {false, false};  // left, right button down on the PC
