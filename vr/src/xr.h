@@ -54,6 +54,8 @@ public:
     // Moves `space` so its origin is the head now, facing where it looks
     // (turned about the vertical axis only).
     void recenter(XrTime t);
+    // Where the head is (between the eyes) in `space` at `t`; false if not tracked.
+    bool head_position(XrTime t, XrVector3f &out) const;
 
     XrInstance instance = XR_NULL_HANDLE;
     XrSystemId system = XR_NULL_SYSTEM_ID;

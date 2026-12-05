@@ -2,6 +2,7 @@
 #include "pointer.h"
 
 #include "log.h"
+#include "xrmath.h"
 
 #include <Limelight.h>
 
@@ -24,41 +25,6 @@ constexpr int kDotPx = 64, kRayW = 16, kRayH = 4;
 uint64_t now_ms() {
     using namespace std::chrono;
     return uint64_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
-}
-
-XrVector3f operator+(XrVector3f a, XrVector3f b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
-XrVector3f operator-(XrVector3f a, XrVector3f b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
-XrVector3f operator*(XrVector3f a, float s) { return {a.x * s, a.y * s, a.z * s}; }
-float dot(XrVector3f a, XrVector3f b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-XrVector3f cross(XrVector3f a, XrVector3f b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
-XrVector3f normalize(XrVector3f a) {
-    const float l = std::sqrt(dot(a, a));
-    return l > 1e-6f ? a * (1 / l) : XrVector3f{0, 0, 1};
-}
-// Rotates v by unit quaternion q.
-XrVector3f rotate(XrQuaternionf q, XrVector3f v) {
-    const XrVector3f u{q.x, q.y, q.z};
-    const XrVector3f t = cross(u, v) * 2;
-    return v + t * q.w + cross(u, t);
-}
-// Quaternion of the rotation whose columns are x, y, z.
-XrQuaternionf from_axes(XrVector3f x, XrVector3f y, XrVector3f z) {
-    const float tr = x.x + y.y + z.z;
-    XrQuaternionf q;
-    if (tr > 0) {
-        const float s = std::sqrt(tr + 1) * 2;
-        q = {(y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, s / 4};
-    } else if (x.x > y.y && x.x > z.z) {
-        const float s = std::sqrt(1 + x.x - y.y - z.z) * 2;
-        q = {s / 4, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s};
-    } else if (y.y > z.z) {
-        const float s = std::sqrt(1 + y.y - x.x - z.z) * 2;
-        q = {(y.x + x.y) / s, s / 4, (z.y + y.z) / s, (z.x - x.z) / s};
-    } else {
-        const float s = std::sqrt(1 + z.z - x.x - y.y) * 2;
-        q = {(z.x + x.z) / s, (z.y + y.z) / s, s / 4, (x.y - y.x) / s};
-    }
-    return q;
 }
 
 // Premultiplied RGBA (as uint32 little-endian R,G,B,A).
@@ -270,7 +236,8 @@ void Pointer::release_buttons(const Mouse &mouse) {
     held_[0] = held_[1] = false;
 }
 
-bool Pointer::update(XrTime t, const std::vector<PanelPose> &poses, const std::vector<Rect> &regions, float radius,
+bool Pointer::update(XrTime t, const std::vector<PanelPose> &poses, const std::vector<XrPosef> &cylinders,
+                     const std::vector<Rect> &regions, float radius,
                      const Mouse &mouse, Menu &menu, Keyboard &keyboard) {
     const float dt = last_t_ && t > last_t_ ? std::min(float(t - last_t_) * 1e-9f, 0.05f) : 0.0f;
     last_t_ = t;
@@ -502,37 +469,36 @@ bool Pointer::update(XrTime t, const std::vector<PanelPose> &poses, const std::v
     if (laser_on_keyboard) { release_buttons(mouse); latch(); return chord; }
     if (!h.pose_valid) { release_buttons(mouse); latch(); return chord; }
 
-    // The ray, in the seated space, against the panels' cylinder (x² + z² = r²).
+    // The ray against each panel's cylinder (x² + z² = r² in its own frame);
+    // the nearest hit inside a panel wins.
     h.ray = true;
     h.end = h.origin + h.dir * kRayLength;
-    const XrVector3f o = h.origin, dir = h.dir;
-    const float a = dir.x * dir.x + dir.z * dir.z;
-    const float b = 2 * (o.x * dir.x + o.z * dir.z);
-    const float c = o.x * o.x + o.z * o.z - radius * radius;
-    const float disc = b * b - 4 * a * c;
     int panel = -1;
-    float u = 0, v = 0;
-    if (a > 1e-6f && disc >= 0) {
-        const float tt = (-b + std::sqrt(disc)) / (2 * a);  // the far side: we're inside the cylinder
-        if (tt > 0) {
+    float u = 0, v = 0, best = 1e9f;
+    for (size_t i = 0; i < poses.size() && i < regions.size() && i < cylinders.size(); i++) {
+        const XrPosef &cp = cylinders[i];
+        const XrQuaternionf inv = conjugate(cp.orientation);
+        const XrVector3f o = rotate(inv, h.origin - cp.position), dir = rotate(inv, h.dir);
+        const float a = dir.x * dir.x + dir.z * dir.z;
+        const float b = 2 * (o.x * dir.x + o.z * dir.z);
+        const float c = o.x * o.x + o.z * o.z - radius * radius;
+        const float disc = b * b - 4 * a * c;
+        if (a < 1e-6f || disc < 0) continue;
+        const float half = poses[i].width_m / radius / 2;
+        for (const float tt : {(-b - std::sqrt(disc)) / (2 * a), (-b + std::sqrt(disc)) / (2 * a)}) {
+            if (tt <= 0 || tt >= best) continue;
             const XrVector3f p = o + dir * tt;
-            const float ang = std::atan2(p.x, -p.z);  // + = right of forward
-            for (size_t i = 0; i < poses.size() && i < regions.size(); i++) {
-                const float half = poses[i].width_m / radius / 2;
-                float d = ang - poses[i].theta;
-                while (d > float(M_PI)) d -= float(2 * M_PI);
-                while (d < -float(M_PI)) d += float(2 * M_PI);
-                if (std::fabs(d) > half || std::fabs(p.y - poses[i].y) > poses[i].height_m / 2) continue;
-                panel = int(i);
-                u = (d + half) / (2 * half);
-                v = (poses[i].y + poses[i].height_m / 2 - p.y) / poses[i].height_m;
-                h.end = p;
-                // The dot: on the panel, a few mm towards you, facing the axis.
-                h.dot = true;
-                h.dot_pos = p + XrVector3f{-std::sin(ang), 0, std::cos(ang)} * 0.005f;
-                h.dot_rot = {0, std::sin(-ang / 2), 0, std::cos(-ang / 2)};
-                break;
-            }
+            const float ang = std::atan2(p.x, -p.z);  // + = right of the panel's centre
+            if (std::fabs(ang) > half || std::fabs(p.y) > poses[i].height_m / 2) continue;
+            best = tt;
+            panel = int(i);
+            u = (ang + half) / (2 * half);
+            v = (poses[i].height_m / 2 - p.y) / poses[i].height_m;
+            h.end = cp.position + rotate(cp.orientation, p);
+            // The dot: on the panel, a few mm towards you, facing the axis.
+            h.dot = true;
+            h.dot_pos = cp.position + rotate(cp.orientation, p + XrVector3f{-std::sin(ang), 0, std::cos(ang)} * 0.005f);
+            h.dot_rot = qmul(cp.orientation, yaw_quat(-ang));
         }
     }
     const bool hit = panel >= 0;

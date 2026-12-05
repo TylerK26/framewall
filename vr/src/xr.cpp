@@ -265,6 +265,14 @@ void Xr::destroy_swapchain(Swapchain &s) {
     s = Swapchain{};
 }
 
+bool Xr::head_position(XrTime t, XrVector3f &out) const {
+    XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+    if (XR_FAILED(xrLocateSpace(view_, space, t, &loc)) || !(loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT))
+        return false;
+    out = loc.pose.position;
+    return true;
+}
+
 void Xr::recenter(XrTime t) {
     XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
     if (XR_FAILED(xrLocateSpace(view_, local_, t, &loc)) || !(loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) ||

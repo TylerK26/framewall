@@ -18,7 +18,8 @@
 //
 // Controllers (see pointer.h): a grip toggles the laser on that controller;
 // trigger or bumper = left click, stick click = right click, stick = scroll.
-// Both grips together open the menu (menu.h): passthrough, recenter, the
+// Both grips together open the menu (menu.h): passthrough, recenter, panels
+// facing you (FACE_HEAD), the
 // on-screen keyboard (keyboard.h; also B or Y while the laser is on), panel
 // size, stream info, quit.
 //
@@ -41,6 +42,7 @@
 #include "video.h"
 #include "wallrender.h"
 #include "xr.h"
+#include "xrmath.h"
 
 #include <Limelight.h>
 #include <SDL3/SDL.h>
@@ -328,6 +330,8 @@ int main(int argc, char **argv) {
     g_video = &video;
 
     std::vector<PanelPose> poses = place(wall, s);
+    std::vector<XrPosef> cylinders;  // this frame's, from poses (cylinder_poses)
+    XrVector3f head{0, 0, 0};       // last tracked head position, for FACE_HEAD
     long long conf_mtime = settings_mtime();
     uint64_t last_conf_check = 0;
     // The panel editor on the PC: Sunshine's port + 5 at the host's address.
@@ -474,7 +478,9 @@ int main(int argc, char **argv) {
         XrFrameState fs{XR_TYPE_FRAME_STATE};
         if (XR_FAILED(xrWaitFrame(xr.session, nullptr, &fs))) { usleep(10000); continue; }
         stats.frame(fs);
-        if (pointer.update(fs.predictedDisplayTime, poses, regions, s.place.radius, mouse, menu, keyboard)) {
+        if (s.place.face_head) xr.head_position(fs.predictedDisplayTime, head);  // keeps the last one if untracked
+        cylinders = cylinder_poses(poses, s.place.radius, s.place.face_head ? &head : nullptr);
+        if (pointer.update(fs.predictedDisplayTime, poses, cylinders, regions, s.place.radius, mouse, menu, keyboard)) {
             if (menu.is_open()) menu.close();
             else { menu.open(fs.predictedDisplayTime); last_info = 0; }
         }
@@ -504,6 +510,13 @@ int main(int argc, char **argv) {
         case Menu::Action::Recenter:
             xr.recenter(fs.predictedDisplayTime);
             menu.close();
+            break;
+        case Menu::Action::ToggleFaceHead:
+            s.place.face_head = !s.place.face_head;
+            unsaved["FACE_HEAD"] = s.place.face_head ? "1" : "0";  // saved like the PC editor's changes
+            last_edit = now_ms();
+            editor.send(editor_snapshot(app->title, wall, s));
+            fwlog("menu: panels face the head %s", s.place.face_head ? "on" : "off");
             break;
         case Menu::Action::ToggleKeyboard:
             keyboard.toggle(fs.predictedDisplayTime);
@@ -540,7 +553,7 @@ int main(int argc, char **argv) {
             std::snprintf(l3, sizeof l3, "Decoded->wall %.1f ms, missed %llu", stats.last.latency,
                           (unsigned long long)stats.last.missed);
             std::snprintf(l4, sizeof l4, "Network %s, %d Mbps", g_poor ? "POOR (packet loss)" : "ok", sc.bitrate / 1000);
-            menu.set_state(passthrough, keyboard.is_open(), s.size, {l1, l2, l3, l4});
+            menu.set_state(passthrough, s.place.face_head, keyboard.is_open(), s.size, {l1, l2, l3, l4});
         }
         menu.prepare();
         keyboard.prepare();
@@ -551,7 +564,7 @@ int main(int argc, char **argv) {
             xrBeginFrame(xr.session, nullptr);
             layers.clear();
             if (fs.shouldRender) {
-                renderer.layers(fs.predictedDisplayTime, passthrough, poses, regions, s.place.radius, layers);
+                renderer.layers(fs.predictedDisplayTime, passthrough, poses, cylinders, regions, s.place.radius, layers);
                 keyboard.layers(layers);
                 menu.layers(layers);
                 pointer.layers(layers);

@@ -52,9 +52,11 @@ public:
     bool init(std::string &err);
 
     // Once per display frame (only acts while focused). `poses`/`regions`:
-    // the panels on the cylinder of `radius` and their rectangles in the
-    // stream. Returns true when both grips were pressed together (the menu).
-    bool update(XrTime t, const std::vector<PanelPose> &poses, const std::vector<Rect> &regions, float radius,
+    // the panels and their rectangles in the stream; `cylinders`: each
+    // panel's cylinder of `radius` (cylinder_poses() in xrmath.h). Returns
+    // true when both grips were pressed together (the menu).
+    bool update(XrTime t, const std::vector<PanelPose> &poses, const std::vector<XrPosef> &cylinders,
+                const std::vector<Rect> &regions, float radius,
                 const Mouse &mouse, Menu &menu, Keyboard &keyboard);
 
     // The Xbox controller as of the last update(): neutral while the laser is

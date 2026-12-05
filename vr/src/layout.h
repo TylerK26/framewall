@@ -36,6 +36,7 @@ struct Placement {
     float meters_1920 = 1.25f; // width of 1920 pixels, in m
     float height = -0.10f;     // m of the wall's centre relative to eye level
     float gap = 0.03f;         // m between neighbouring panels
+    bool face_head = false;    // FACE_HEAD: each panel turns to face the head (see cylinder_poses in xrmath.h)
 };
 
 struct PanelPose {

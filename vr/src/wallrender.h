@@ -38,11 +38,13 @@ public:
     void start(VideoPipeline &video);
     void stop();
 
-    // This frame's layers, valid until the next call. `poses` and `regions`:
-    // one per panel (placement on the cylinder, rectangle in the stream).
+    // This frame's layers, valid until the next call. `poses`, `cylinders`
+    // and `regions`: one per panel (its size, its cylinder's pose from
+    // cylinder_poses() in xrmath.h, its rectangle in the stream).
     // Call with xr.queue_mu held (it's part of the frame's begin/end).
     void layers(XrTime display_time, bool passthrough, const std::vector<PanelPose> &poses,
-                const std::vector<Rect> &regions, float radius, std::vector<XrCompositionLayerBaseHeader *> &out);
+                const std::vector<XrPosef> &cylinders, const std::vector<Rect> &regions, float radius,
+                std::vector<XrCompositionLayerBaseHeader *> &out);
 
     // Frames converted since the last call: count, GPU time (sum, max) and
     // decoded -> on-the-wall time (sum), all in ms.

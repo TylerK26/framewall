@@ -533,7 +533,8 @@ bool WallRenderer::convert(VideoPipeline &video, int idx, uint64_t gen, std::chr
 }
 
 void WallRenderer::layers(XrTime display_time, bool passthrough, const std::vector<PanelPose> &poses,
-                          const std::vector<Rect> &regions, float radius, std::vector<XrCompositionLayerBaseHeader *> &out) {
+                          const std::vector<XrPosef> &cylinders, const std::vector<Rect> &regions, float radius,
+                          std::vector<XrCompositionLayerBaseHeader *> &out) {
     out.clear();
     {
         XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
@@ -560,7 +561,7 @@ void WallRenderer::layers(XrTime display_time, bool passthrough, const std::vect
         }
     }
     if (!has_frame_) return;
-    cylinders_.assign(std::min(poses.size(), regions.size()), {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR});
+    cylinders_.assign(std::min({poses.size(), cylinders.size(), regions.size()}), {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR});
     for (size_t i = 0; i < cylinders_.size(); i++) {
         const PanelPose &p = poses[i];
         const Rect &r = regions[i];
@@ -570,11 +571,7 @@ void WallRenderer::layers(XrTime display_time, bool passthrough, const std::vect
         c.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
         c.subImage.swapchain = wall_.handle;
         c.subImage.imageRect = {{r.x, r.y}, {r.w, r.h}};
-        // The cylinder's axis through the head, at the panel's height, turned
-        // so the visible arc is centred on the panel (+theta = to the right).
-        const float a = -p.theta;
-        c.pose.orientation = {0, std::sin(a / 2), 0, std::cos(a / 2)};
-        c.pose.position = {0, p.y, 0};
+        c.pose = cylinders[i];  // the visible arc centred on the panel
         c.radius = radius;
         c.centralAngle = p.width_m / radius;
         c.aspectRatio = p.width_m / p.height_m;

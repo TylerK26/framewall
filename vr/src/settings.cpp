@@ -48,7 +48,8 @@ std::string settings_path() {
 bool set_panel_setting(Settings &s, const std::string &k, const std::string &v) {
     float f;
     if (!parse_float(v, f)) return false;
-    if (k == "DISTANCE") { if (f < 0.3f) return false; s.place.radius = f; }
+    if (k == "FACE_HEAD") { if (f != 0 && f != 1) return false; s.place.face_head = f == 1; }
+    else if (k == "DISTANCE") { if (f < 0.3f) return false; s.place.radius = f; }
     else if (k == "HEIGHT") s.place.height = f;
     else if (k == "GAP") { if (f < 0) return false; s.place.gap = f; }
     else if (k == "SIZE") { if (f <= 0.05f) return false; s.size = f; }
@@ -88,7 +89,7 @@ void load_settings(Settings &s) {
         else if (k == "AUDIO") s.audio = v != "0";
         else if (k == "QUIT_ON_EXIT") s.quit_on_exit = v != "0";
         else if (k == "PASSTHROUGH") s.passthrough = v == "1";
-        else if (k == "SIZE" || k == "DISTANCE" || k == "HEIGHT" || k == "GAP" || ends_with(k, "_SIZE")) {
+        else if (k == "SIZE" || k == "DISTANCE" || k == "HEIGHT" || k == "GAP" || k == "FACE_HEAD" || ends_with(k, "_SIZE")) {
             if (!set_panel_setting(s, k, v)) fwlog("settings: ignoring %s=%s", k.c_str(), v.c_str());
         } else if (!k.empty()) fwlog("settings: unknown key %s", k.c_str());
     }
@@ -182,7 +183,8 @@ std::string editor_snapshot(const std::string &app, const Wall &wall, const Sett
     o << "set SIZE " << num(s.size) << "\n"
       << "set DISTANCE " << num(s.place.radius) << "\n"
       << "set HEIGHT " << num(s.place.height) << "\n"
-      << "set GAP " << num(s.place.gap) << "\n";
+      << "set GAP " << num(s.place.gap) << "\n"
+      << "set FACE_HEAD " << (s.place.face_head ? 1 : 0) << "\n";
     for (const auto &p : wall.panels) o << "set " << panel_size_key(p.name) << " " << num(panel_scale(s, p.name)) << "\n";
     o << "ready\n";
     return o.str();

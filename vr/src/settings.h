@@ -31,8 +31,8 @@ void load_settings(Settings &s);
 // The settings file's modification time (ns), to notice edits; 0 if missing.
 long long settings_mtime();
 
-// Applies one panel setting (SIZE, DISTANCE, HEIGHT, GAP, SCREENS_SIZE,
-// VIRTUALn_SIZE) given as text. Returns false for any other key or a value
+// Applies one panel setting (SIZE, DISTANCE, HEIGHT, GAP, FACE_HEAD 0/1,
+// SCREENS_SIZE, VIRTUALn_SIZE) given as text. Returns false for any other key or a value
 // out of range.
 bool set_panel_setting(Settings &s, const std::string &key, const std::string &value);
 // Writes these KEY=VALUE changes into the settings file, keeping everything

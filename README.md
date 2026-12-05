@@ -182,14 +182,17 @@ It picks the host's preset matching the headset's refresh rate.
   away (forward) or pulls it closer (back). Shown again, it comes back where
   you left it, or low in front of you if you've turned well away from it.
 - **Menu** (both grips): passthrough on/off (remembered), recenter the panels
-  in front of you, show / hide the keyboard, all panels smaller / bigger, quit (pull twice), and the
+  in front of you, panels face you on/off (remembered; when on, each panel
+  stays where it is but turns to face your head as you lean or move, instead
+  of keeping its angle to where you sit), show / hide the keyboard, all panels smaller / bigger, quit (pull twice), and the
   stream's frame rate, latency and connection. While it's open, nothing
   reaches the PC.
 - **Passthrough** uses OpenXR's own blend mode (`ALPHA_BLEND`): SteamVR shows
   your room through the app with whatever camera source it uses.
 - **Panel sizes and placement:** run `framewall-panels` on the PC while
   streaming (see below). It's a small window with a slider for each panel's
-  size, plus distance, height and the gap between panels. The window is on
+  size, plus distance, height, the gap between panels and the "panels turn
+  to face you" switch. The window is on
   your PC's screen, so you can see it in the headset and drag the sliders with
   the laser or the PC's mouse; the panels change as you drag, and the other
   panels move to make room. framewall-vr saves the values on the headset, in
@@ -249,8 +252,8 @@ are, and the wall is placed to their right. Multi-monitor layouts are tested
 with simulated screens only.
 
 Headset (`~/.config/framewall-vr.conf`): `SIZE`, `SCREENS_SIZE`,
-`VIRTUAL1_SIZE`, `VIRTUAL2_SIZE`, ..., `DISTANCE`, `HEIGHT`, `GAP` (applied
-live), `PASSTHROUGH` (also in the menu), and `APP`, `BITRATE_KBPS`, `AUDIO`,
+`VIRTUAL1_SIZE`, `VIRTUAL2_SIZE`, ..., `DISTANCE`, `HEIGHT`, `GAP`,
+`FACE_HEAD` (applied live; `FACE_HEAD` is also in the menu), `PASSTHROUGH` (also in the menu), and `APP`, `BITRATE_KBPS`, `AUDIO`,
 `HOST`, `QUIT_ON_EXIT` (applied on the next start).
 
 ## Tips

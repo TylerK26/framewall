@@ -15,6 +15,7 @@ VIRTUAL2_SIZE=1   # virtual monitor 2 (on the right)
 DISTANCE=1.5      # how far away the panels are, in metres
 HEIGHT=-0.1       # up (+) or down (-) from eye level, in metres
 GAP=0.03          # space between panels, in metres
+FACE_HEAD=0       # 1 = each panel turns to face your head as you move (also in the menu: both grips)
 
 # ---- Stream: these apply the next time framewall-vr starts ----
 
