@@ -9,34 +9,84 @@
 #
 # framewall-vr connects to this window (TCP, Sunshine's PORT + 5 from
 # ~/.config/framewall/config), so it can be opened before or after the
-# stream starts.
+# stream starts. The link is TLS with Moonlight's pairing: this window shows
+# Sunshine's certificate (which the headset checks against the one it paired
+# with) and accepts only headsets whose client certificate Sunshine paired.
 #
 #   framewall-panels [--port N]
 #
-# Needs PySide6 or PyQt6.
+# Needs PySide6 or PyQt6 (Qt 6.4 or newer, with TLS).
 #
 # Copyright (C) 2026 framewall contributors. GPL-3.0-or-later.
 import argparse
+import json
 import os
 import re
 import sys
 
 try:
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QCryptographicHash, Qt
     from PySide6.QtGui import QFont
-    from PySide6.QtNetwork import QHostAddress, QTcpServer
+    from PySide6.QtNetwork import (QHostAddress, QSsl, QSslCertificate, QSslConfiguration, QSslKey, QSslServer,
+                                 QSslSocket)
     from PySide6.QtWidgets import (QApplication, QCheckBox, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
                                    QLabel, QPushButton, QSlider, QVBoxLayout, QWidget)
 except ImportError:
-    from PyQt6.QtCore import Qt
+    from PyQt6.QtCore import QCryptographicHash, Qt
     from PyQt6.QtGui import QFont
-    from PyQt6.QtNetwork import QHostAddress, QTcpServer
+    from PyQt6.QtNetwork import (QHostAddress, QSsl, QSslCertificate, QSslConfiguration, QSslKey, QSslServer,
+                                 QSslSocket)
     from PyQt6.QtWidgets import (QApplication, QCheckBox, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
                                  QLabel, QPushButton, QSlider, QVBoxLayout, QWidget)
 
 DEFAULT_PORT = 48389  # Sunshine base port, as in host/config.example
 # Defaults, as in client/framewall-vr.conf.example.
 DEFAULTS = {"SIZE": 1.0, "DISTANCE": 1.5, "HEIGHT": -0.1, "GAP": 0.03}
+
+
+def config_home():
+    return os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+
+
+def sunshine_conf():
+    """framewall's sunshine.conf as a dict (KEY = VALUE lines)."""
+    out = {}
+    try:
+        with open(os.path.join(config_home(), "framewall", "sunshine", "sunshine.conf")) as f:
+            for line in f:
+                k, eq, v = line.partition("=")
+                if eq and not k.strip().startswith("#"):
+                    out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def sunshine_identity(conf):
+    """Sunshine's certificate and key (PEM bytes): `cert` and `pkey` from its
+    config, relative to Sunshine's config directory, else its defaults."""
+    base = os.path.join(config_home(), "sunshine")
+    paths = []
+    for key, default in (("cert", "credentials/cacert.pem"), ("pkey", "credentials/cakey.pem")):
+        paths.append(os.path.join(base, os.path.expanduser(conf.get(key) or default)))
+    with open(paths[0], "rb") as c, open(paths[1], "rb") as k:
+        return c.read(), k.read()
+
+
+def paired_digests(conf):
+    """SHA-256 digests of the client certificates Sunshine has paired."""
+    path = conf.get("file_state") or os.path.join(config_home(), "framewall", "sunshine", "state.json")
+    try:
+        with open(path) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return set()
+    root = state.get("root", state)
+    out = set()
+    for dev in root.get("named_devices", []):
+        for cert in QSslCertificate.fromData(dev.get("cert", "").encode(), QSsl.EncodingFormat.Pem):
+            out.add(bytes(cert.digest(QCryptographicHash.Algorithm.Sha256)))
+    return out
 
 
 def sunshine_port():
@@ -183,8 +233,27 @@ class Window(QWidget):
         self.note.setEnabled(False)  # greyed: a hint
         root.addWidget(self.note)
 
-        self.server = QTcpServer(self)
-        self.server.newConnection.connect(self.accept)
+        # TLS with Sunshine's identity; the headset's certificate is checked
+        # against Sunshine's paired devices once the handshake is done.
+        self.server = QSslServer(self)
+        self.server.pendingConnectionAvailable.connect(self.accept)
+        self.server.errorOccurred.connect(lambda sock, err: None)  # failed handshakes: just dropped
+        try:
+            if not QSslSocket.supportsSsl():
+                raise RuntimeError("Qt has no TLS support (install Qt's OpenSSL backend)")
+            cert, key = sunshine_identity(sunshine_conf())
+            cfg = QSslConfiguration.defaultConfiguration()
+            cfg.setLocalCertificate(QSslCertificate(cert, QSsl.EncodingFormat.Pem))
+            cfg.setPrivateKey(QSslKey(key, QSsl.KeyAlgorithm.Rsa, QSsl.EncodingFormat.Pem))
+            cfg.setPeerVerifyMode(QSslSocket.PeerVerifyMode.QueryPeer)  # self-signed: checked by hand
+            cfg.setProtocol(QSsl.SslProtocol.TlsV1_2OrLater)
+            if cfg.localCertificate().isNull() or cfg.privateKey().isNull():
+                raise RuntimeError("Sunshine's certificate or key doesn't load")
+            self.server.setSslConfiguration(cfg)
+        except (OSError, RuntimeError) as e:
+            self.set_connected(False, f"Can't use Sunshine's certificate: {e}"
+                                      " (has framewall's Sunshine run and been paired?)")
+            return
         if self.server.listen(QHostAddress(QHostAddress.SpecialAddress.Any), port):
             self.set_connected(False)
         else:
@@ -196,6 +265,14 @@ class Window(QWidget):
     def accept(self):
         while self.server.hasPendingConnections():
             sock = self.server.nextPendingConnection()
+            peer = sock.peerAddress().toString().removeprefix("::ffff:")
+            cert = sock.peerCertificate()
+            if cert.isNull() or bytes(cert.digest(QCryptographicHash.Algorithm.Sha256)) not in paired_digests(sunshine_conf()):
+                sock.abort()
+                sock.deleteLater()
+                if self.sock is None:
+                    self.status.setText(f"Turned away {peer}: not a headset paired with this PC")
+                continue
             if self.sock is not None:  # a newer framewall-vr replaces the old one
                 self.sock.disconnected.disconnect()
                 self.sock.abort()
@@ -203,7 +280,6 @@ class Window(QWidget):
             self.sock, self.buf, self.incoming = sock, b"", None
             sock.readyRead.connect(self.read)
             sock.disconnected.connect(self.dropped)
-            peer = sock.peerAddress().toString().removeprefix("::ffff:")
             self.status.setText(f"Headset connecting ({peer})…")
 
     def dropped(self):

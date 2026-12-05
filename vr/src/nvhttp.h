@@ -36,6 +36,8 @@ public:
 
     const std::string &address() const { return address_; }
     int http_port() const { return http_port_; }
+    // The host's certificate, as Moonlight paired with it (PEM).
+    const std::string &server_cert() const { return server_cert_; }
 
 private:
     bool get(bool https, const std::string &path, const std::string &query, long timeout_ms,

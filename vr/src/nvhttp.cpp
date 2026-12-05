@@ -3,7 +3,11 @@
 
 #include <Limelight.h>
 #include <curl/curl.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
+#include <openssl/x509.h>
 
 #include <algorithm>
 #include <cctype>
@@ -30,6 +34,28 @@ std::string pem_body(const std::string &pem) {
     for (size_t k = i; k < end; k++)
         if (!std::isspace(static_cast<unsigned char>(pem[k]))) out += pem[k];
     return out;
+}
+
+// curl's pin for a PEM certificate's public key: "sha256//<base64 of the
+// SHA-256 of its SubjectPublicKeyInfo>"; "" if it doesn't parse.
+std::string public_key_pin(const std::string &cert_pem) {
+    BIO *bio = BIO_new_mem_buf(cert_pem.data(), int(cert_pem.size()));
+    X509 *x = bio ? PEM_read_bio_X509(bio, nullptr, nullptr, nullptr) : nullptr;
+    if (bio) BIO_free(bio);
+    if (!x) return "";
+    std::string pin;
+    unsigned char *der = nullptr;
+    const int len = i2d_PUBKEY(X509_get0_pubkey(x), &der);
+    if (len > 0) {
+        unsigned char digest[SHA256_DIGEST_LENGTH];
+        SHA256(der, size_t(len), digest);
+        unsigned char b64[64];
+        const int n = EVP_EncodeBlock(b64, digest, sizeof digest);
+        pin = "sha256//" + std::string(reinterpret_cast<char *>(b64), size_t(n));
+    }
+    OPENSSL_free(der);
+    X509_free(x);
+    return pin;
 }
 
 std::string random_hex(size_t bytes) {
@@ -75,6 +101,17 @@ NvHttp::NvHttp(std::string address, int http_port, std::string client_cert, std:
 
 bool NvHttp::get(bool https, const std::string &path, const std::string &query, long timeout_ms,
                  std::string &body, std::string &err) {
+    // HTTPS only to the PC Moonlight paired with: its public key is pinned
+    // in the TLS handshake, so nothing (the launch request carries the
+    // stream's key) goes out to anyone else.
+    std::string pin;
+    if (https) {
+        pin = public_key_pin(server_cert_);
+        if (pin.empty()) {
+            err = "no valid certificate saved for this host (pair it in Moonlight)";
+            return false;
+        }
+    }
     CURL *c = curl_easy_init();
     if (!c) { err = "curl init failed"; return false; }
     const std::string url = std::string(https ? "https" : "http") + "://" + address_ + ":" +
@@ -94,15 +131,22 @@ bool NvHttp::get(bool https, const std::string &path, const std::string &query, 
         curl_easy_setopt(c, CURLOPT_SSLCERTTYPE, "PEM");
         curl_easy_setopt(c, CURLOPT_SSLKEY_BLOB, &key);
         curl_easy_setopt(c, CURLOPT_SSLKEYTYPE, "PEM");
-        // The host's certificate is self-signed; it is pinned below instead.
+        // The host's certificate is self-signed, so there's no CA chain to
+        // check; its public key is pinned instead (checked during the
+        // handshake, whatever VERIFYPEER says), and the whole certificate is
+        // compared again below.
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
+        curl_easy_setopt(c, CURLOPT_PINNEDPUBLICKEY, pin.c_str());
         curl_easy_setopt(c, CURLOPT_CERTINFO, 1L);
     }
     const CURLcode rc = curl_easy_perform(c);
     bool ok = rc == CURLE_OK;
-    if (!ok) err = std::string("can't reach ") + address_ + ": " + curl_easy_strerror(rc);
-    if (ok && https && !server_cert_.empty()) {
+    if (rc == CURLE_SSL_PINNEDPUBKEYNOTMATCH)
+        err = "the host at " + address_ + " isn't the PC Moonlight paired with (its key doesn't match; re-pair in Moonlight if the PC's Sunshine was reinstalled)";
+    else if (!ok)
+        err = std::string("can't reach ") + address_ + ": " + curl_easy_strerror(rc);
+    if (ok && https) {
         curl_certinfo *ci = nullptr;
         bool match = false;
         if (curl_easy_getinfo(c, CURLINFO_CERTINFO, &ci) == CURLE_OK && ci && ci->num_of_certs > 0) {

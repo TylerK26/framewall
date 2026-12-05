@@ -110,12 +110,16 @@ framewall install
 ```
 
 `framewall install` prints the wall presets, the web UI address, and the
-ports to open in your firewall. For example, with ufw and the default port:
+ports to open in your firewall. Open only those; for example, with ufw and
+the default port:
 
 ```sh
-sudo ufw allow 48384:48410/tcp
-sudo ufw allow 48384:48410/udp
+sudo ufw allow proto tcp to any port 48384,48389,48394,48410
+sudo ufw allow proto udp to any port 48395,48398,48399,48400,48402
 ```
+
+Sunshine's web UI (port 48390, used to enter pairing PINs) answers only on
+the PC itself, so it needs no firewall rule.
 
 It runs as a systemd user service (`framewall.service`) from login. Run
 `framewall install` again after changing the config; pairing is kept.
@@ -224,7 +228,7 @@ headset from a clean checkout; it writes the tarball and its checksum to
 
 ### 5. Host: the panel editor (optional)
 
-`framewall-panels` needs PySide6 or PyQt6 (e.g. `python-pyqt6` on Arch):
+`framewall-panels` needs PySide6 or PyQt6, Qt 6.4 or newer with TLS (e.g. `python-pyqt6` on Arch):
 
 ```sh
 install -m 755 host/framewall-panels ~/.local/bin/framewall-panels
@@ -233,8 +237,10 @@ install -Dm 644 host/framewall-panels.desktop ~/.local/share/applications/framew
 
 It shows up as **Framewall panels** in the app menu, and it can be opened
 before or after the stream starts. framewall-vr connects to it at the
-host's address on Sunshine's `PORT` + 5 (TCP 48394 by default), which is
-inside the firewall range above.
+host's address on Sunshine's `PORT` + 5 (TCP 48394 by default, among the
+ports above). The link is TLS using Moonlight's pairing: the editor accepts
+only headsets paired with this PC's Sunshine, and the headset only talks to
+the PC it paired with, so nobody else on the network can move the panels.
 
 ## Configuration
 
@@ -299,9 +305,12 @@ scaled into the smaller stream).
 - KDE Plasma (KWin) only: the capture and the virtual monitors use KWin
   protocols.
 - Screens must use 100% scaling.
-- `krfb-virtualmonitor` also opens a VNC port per virtual monitor (5911,
-  5912, …) protected by a random password; keep those ports closed in your
-  firewall.
+- `krfb-virtualmonitor` also opens a VNC server per virtual monitor (ports
+  5911, 5912, …). framewall runs it in an empty network namespace, so those
+  servers can't be reached at all, not even from the PC. That needs
+  unprivileged user namespaces (on by default on Arch, Fedora and Ubuntu);
+  without them `framewall up` warns, and you should keep those ports closed in
+  your firewall.
 - Don't add or remove other monitors while a wall is streaming: KWin reshuffles
   the layout and the mouse mapping goes wrong until you reconnect.
 

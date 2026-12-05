@@ -162,6 +162,8 @@ ${USE_ADAPTER:+adapter_name = $USE_ADAPTER}
 $([[ "$USE_ENCODER" == vaapi && "$VAAPI_QUALITY" != auto ]] && echo "vaapi_quality = $VAAPI_QUALITY")
 ${FEC_PERCENT:+fec_percentage = $FEC_PERCENT}
 system_tray = disabled
+# The admin web UI (pairing PINs) answers only on this PC.
+origin_web_ui_allowed = pc
 file_apps = $SUNSHINE_DIR/apps.json
 file_state = $SUNSHINE_DIR/state.json
 credentials_file = $SUNSHINE_DIR/state.json
@@ -327,6 +329,19 @@ cmd_apps() {
     done
 }
 
+# krfb-virtualmonitor also serves each virtual monitor over VNC, on every
+# network interface (it has no option to listen locally only), guarded by a
+# password VNC cuts to 8 characters. framewall only needs the monitor, so
+# krfb runs in its own empty network namespace: its VNC port exists there,
+# but nothing (not even this PC) can reach it. KWin, PipeWire and D-Bus are
+# reached through socket files, which a network namespace doesn't affect.
+# Needs unprivileged user namespaces (on by default on Arch, Fedora, Ubuntu).
+vmon_sandbox() {
+    if unshare --user --map-current-user --net true 2>/dev/null; then
+        echo "unshare --user --map-current-user --net"
+    fi
+}
+
 cmd_up() {
     local preset="${1:-}"
     [[ -n "$preset" ]] || die "usage: framewall up COUNT WIDTHxHEIGHT REFRESH"
@@ -341,9 +356,14 @@ cmd_up() {
     local screens
     screens=$(kscreen_json)
 
+    local sandbox
+    sandbox=$(vmon_sandbox)
+    [[ -n "$sandbox" ]] || echo "framewall: warning: can't isolate krfb's VNC servers (user namespaces are off):" \
+        "TCP ports 5911-$((5910 + count)) show the virtual monitors; keep them closed in your firewall" >&2
     local i
     for i in $(seq 1 "$count"); do
-        systemd-run --user --quiet --collect --unit="framewall-vmon$i" \
+        # shellcheck disable=SC2086  # $sandbox: a command prefix, or nothing
+        systemd-run --user --quiet --collect --unit="framewall-vmon$i" $sandbox \
             krfb-virtualmonitor --name "wall$i" --resolution "${w}x$h" --scale 1 \
             --password "$(head -c 12 /dev/urandom | base64)" --port $((5910 + i))
         wait_for_output "Virtual-wall$i" || { cmd_down; die "Virtual-wall$i never appeared (journalctl --user -u framewall-vmon$i)"; }
@@ -446,10 +466,21 @@ UNIT
     echo "framewall: Sunshine \"$NAME\" running on port $PORT"
     echo "  $(describe_encoder)"
     echo "  pair from Moonlight, then enter the PIN at https://localhost:$((PORT + 1))"
-    echo "  firewall: allow TCP $((PORT - 5)),$PORT,$((PORT + 1)),$((PORT + 5)) (framewall-panels),$((PORT + 21)) and UDP $((PORT + 6)) (foveation),$((PORT + 9))-$((PORT + 11)),$((PORT + 13))"
+    echo "  firewall: allow TCP $(firewall_ports tcp) and UDP $(firewall_ports udp)" \
+         "(only these: the web UI on $((PORT + 1)) is for this PC only)"
     echo "  wall presets (framewall-vr picks the one at the headset's refresh rate):"
     local a
     while IFS= read -r a; do echo "    $a"; done < <(cmd_apps)
+}
+
+# The ports the headset needs, comma-separated, for `tcp` or `udp`:
+# Sunshine's HTTPS, HTTP and RTSP and the panel editor (PORT + 5); Sunshine's
+# video, control, audio and microphone streams and foveation (PORT + 6).
+firewall_ports() {
+    case "$1" in
+    tcp) echo "$((PORT - 5)),$PORT,$((PORT + 5)),$((PORT + 21))" ;;
+    udp) echo "$((PORT + 6)),$((PORT + 9)),$((PORT + 10)),$((PORT + 11)),$((PORT + 13))" ;;
+    esac
 }
 
 cmd_uninstall() {

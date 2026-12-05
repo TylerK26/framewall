@@ -363,7 +363,8 @@ int main(int argc, char **argv) {
     long long conf_mtime = settings_mtime();
     uint64_t last_conf_check = 0;
     // The panel editor on the PC: Sunshine's port + 5 at the host's address.
-    ControlLink editor(http->address(), http->http_port() + 5);
+    // TLS on both sides with Moonlight's pairing (see control.h).
+    ControlLink editor(http->address(), http->http_port() + 5, mc.certificate, mc.key, http->server_cert());
     // Foveation requests: Sunshine's port + 6 (UDP).
     std::unique_ptr<FoveaSender> fovea;
     if (fplan.on) {
