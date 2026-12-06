@@ -14,6 +14,13 @@
 #   0003  Foveated streaming: with SUNSHINE_FOVEATION_PORT set, framewall-vr's
 #         gaze requests (UDP) make the converter warp the wall into a smaller
 #         stream, full resolution where you look (see vr/src/fovea.h).
+#   0004  Windows: `output_name = workspace` for Desktop Duplication: the
+#         region in SUNSHINE_WORKSPACE_REGION_FILE (several displays) as one
+#         stream.
+#   0005  Windows: foveated streaming in the D3D11 converter (0003's shared
+#         code moves to src/framewall_fovea*.h).
+# The Windows build is GitHub Actions' (.github/workflows/windows.yml); this
+# script builds for Linux. 0004/0005 change nothing on Linux.
 #
 # NVENC (NVIDIA's encoder) needs CUDA: it's built in when the CUDA toolkit is
 # installed (nvcc in PATH or /opt/cuda), unless --no-cuda. framewall's host

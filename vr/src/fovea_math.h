@@ -12,7 +12,7 @@
 // headset undoes exactly the warp of each frame whatever the encoder does.
 //
 // This file is shared: framewall's vr/src/fovea_math.h and the Sunshine patch
-// (sunshine/0003-*.patch: src/platform/linux/framewall_fovea_math.h) must stay
+// (sunshine/0003-*.patch, moved to src/framewall_fovea_math.h by 0005) must stay
 // identical.
 //
 // Copyright (C) 2026 framewall contributors. GPL-3.0-or-later.

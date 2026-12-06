@@ -1,0 +1,550 @@
+From fc6ad9007b636d7a1a78fc9e845815ebe51ec377 Mon Sep 17 00:00:00 2001
+From: framewall <framewall@localhost>
+Date: Sat, 5 Dec 2026 21:09:02 -0800
+Subject: [PATCH 4/5] windows: add 'workspace' output (several outputs as one
+ image)
+
+output_name = workspace captures a rectangle spanning several outputs as
+one image: the one in the file named by SUNSHINE_WORKSPACE_REGION_FILE
+("x y width height", desktop coordinates in physical pixels), else the
+bounding box of all outputs. Each output inside it is duplicated with
+Desktop Duplication on one adapter (adapter_name, else the one holding
+most of the region) and copied into place; the cursor is drawn on top
+from whichever output has it. SDR (BGRA8) and GPU encoders only; outputs
+on another adapter or rotated stay black for now.
+---
+ src/display_device.cpp                |   6 +
+ src/platform/windows/display.h        |  42 +++
+ src/platform/windows/display_base.cpp |  18 ++
+ src/platform/windows/display_vram.cpp | 402 ++++++++++++++++++++++++++
+ 4 files changed, 468 insertions(+)
+
+diff --git a/src/display_device.cpp b/src/display_device.cpp
+index 89ab4fdb..d10e3f59 100644
+--- a/src/display_device.cpp
++++ b/src/display_device.cpp
+@@ -930,6 +930,12 @@ namespace display_device {
+   }
+ 
+   std::string map_output_name(const std::string &output_name) {
++#ifdef _WIN32
++    // framewall: "workspace" is several outputs as one image (display_workspace_vram_t), not a device id.
++    if (output_name == "workspace") {
++      return output_name;
++    }
++#endif
+     std::lock_guard lock {DD_DATA.mutex};
+     if (!DD_DATA.sm_instance) {
+       // Fallback to giving back the output name if the platform is not supported.
+diff --git a/src/platform/windows/display.h b/src/platform/windows/display.h
+index 8f5e9a7c..bc6fd1d9 100644
+--- a/src/platform/windows/display.h
++++ b/src/platform/windows/display.h
+@@ -757,6 +757,48 @@ namespace platf::dxgi {
+   /**
+    * Display duplicator that uses the Windows.Graphics.Capture API.
+    */
++  /**
++   * @brief framewall: several outputs captured together as ONE image, the
++   * "workspace" output.
++   *
++   * Captures the rectangle in the file named by SUNSHINE_WORKSPACE_REGION_FILE
++   * ("x y width height", desktop coordinates in physical pixels), else the
++   * bounding box of all outputs. Every output inside it is duplicated (Desktop
++   * Duplication) on one adapter and copied into place; the cursor is drawn on
++   * top. SDR only (BGRA8).
++   */
++  class display_workspace_vram_t: public display_ddup_vram_t {
++  public:
++    static constexpr std::string_view workspace_name {"workspace"};  ///< output_name that selects it
++
++    int init(const ::video::config_t &config);
++    capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) override;
++    capture_e release_snapshot() override;
++    std::vector<DXGI_FORMAT> get_supported_capture_formats() override;
++
++  private:
++    /**
++     * @brief One output of the workspace.
++     */
++    struct part_t {
++      output_t output;  ///< DXGI output.
++      std::unique_ptr<duplication_t> own_dup;  ///< Its duplication (part 0 uses display_ddup_vram_t::dup instead).
++      duplication_t *dup = nullptr;  ///< The duplication in use.
++      RECT rect {};  ///< Desktop coordinates.
++      std::string name;  ///< DXGI device name (as in "\\\\.\\DISPLAY1").
++      bool pointer_visible = false;  ///< The cursor is on this output.
++      POINT pointer {};  ///< Cursor position, relative to the output.
++    };
++
++    capture_e acquire(part_t &part, std::chrono::milliseconds timeout, bool &frame_updated, bool &mouse_updated, LONGLONG &qpc);
++
++    std::vector<std::unique_ptr<part_t>> parts;  ///< The outputs inside the region.
++    RECT region {};  ///< Captured rectangle, desktop coordinates.
++    texture2d_t canvas;  ///< The region, assembled from every output's last frame.
++    render_target_t canvas_rt;  ///< For clearing the canvas.
++    std::size_t wait_index = 0;  ///< Output to block on next while nothing changes.
++  };
++
+   class wgc_capture_t {
+     winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice uwp_device {nullptr};
+     winrt::Windows::Graphics::Capture::GraphicsCaptureItem item {nullptr};
+diff --git a/src/platform/windows/display_base.cpp b/src/platform/windows/display_base.cpp
+index f97b6933..ac1db219 100644
+--- a/src/platform/windows/display_base.cpp
++++ b/src/platform/windows/display_base.cpp
+@@ -1027,6 +1027,19 @@ namespace platf {
+    * @param hwdevice_type enables possible use of hardware encoder
+    */
+   std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
++    // framewall: several outputs as one image (Desktop Duplication, GPU encoders only).
++    if (display_name == dxgi::display_workspace_vram_t::workspace_name) {
++      if (hwdevice_type != mem_type_e::dxgi) {
++        BOOST_LOG(error) << "[workspace] capture needs a hardware (GPU) encoder"sv;
++        return nullptr;
++      }
++      auto disp = std::make_shared<dxgi::display_workspace_vram_t>();
++      if (!disp->init(config)) {
++        return disp;
++      }
++      return nullptr;
++    }
++
+     if (config::video.capture == "ddx" || config::video.capture.empty()) {
+       if (hwdevice_type == mem_type_e::dxgi) {
+         auto disp = std::make_shared<dxgi::display_ddup_vram_t>();
+@@ -1127,6 +1140,11 @@ namespace platf {
+       }
+     }
+ 
++    // framewall: all outputs (or the region file's rectangle) as one image
++    if (!display_names.empty()) {
++      display_names.emplace_back(dxgi::display_workspace_vram_t::workspace_name);
++    }
++
+     return display_names;
+   }
+ 
+diff --git a/src/platform/windows/display_vram.cpp b/src/platform/windows/display_vram.cpp
+index 917c5c39..314a6578 100644
+--- a/src/platform/windows/display_vram.cpp
++++ b/src/platform/windows/display_vram.cpp
+@@ -6,6 +6,8 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <cstdlib>
++#include <fstream>
+ #include <span>
+ 
+ // platform includes
+@@ -2152,6 +2154,406 @@ namespace platf::dxgi {
+     return encode_device;
+   }
+ 
++  // ---- framewall: the "workspace" output (several outputs as one image) ----
++
++  /**
++   * @brief The rectangle to capture, from SUNSHINE_WORKSPACE_REGION_FILE.
++   *
++   * @param region Set to the file's "x y width height" (desktop coordinates).
++   * @return True if the file named a usable rectangle.
++   */
++  static bool workspace_region_from_file(RECT &region) {
++    const char *path = std::getenv("SUNSHINE_WORKSPACE_REGION_FILE");
++    if (!path || !*path) {
++      return false;
++    }
++    std::ifstream in(path);
++    long x, y, w, h;
++    if (!(in >> x >> y >> w >> h) || w <= 0 || h <= 0) {
++      return false;
++    }
++    region = {x, y, x + w, y + h};
++    BOOST_LOG(info) << "[workspace] region from "sv << path << ": "sv << w << 'x' << h << '+' << x << '+' << y;
++    return true;
++  }
++
++  static bool rect_intersect(const RECT &a, const RECT &b, RECT &out) {
++    out = {std::max(a.left, b.left), std::max(a.top, b.top), std::min(a.right, b.right), std::min(a.bottom, b.bottom)};
++    return out.left < out.right && out.top < out.bottom;
++  }
++
++  std::vector<DXGI_FORMAT> display_workspace_vram_t::get_supported_capture_formats() {
++    // One format for every output, so their frames can be copied into one image.
++    return {DXGI_FORMAT_B8G8R8A8_UNORM};
++  }
++
++  int display_workspace_vram_t::init(const ::video::config_t &config) {
++    // Every attached output, to pick the region and the adapter.
++    struct found_t {
++      std::wstring device_name;
++      RECT rect;
++      DXGI_MODE_ROTATION rotation;
++      LUID adapter;
++      std::wstring adapter_desc;
++    };
++
++    std::vector<found_t> found;
++    {
++      factory1_t f;
++      if (FAILED(CreateDXGIFactory1(IID_IDXGIFactory1, (void **) &f))) {
++        BOOST_LOG(error) << "[workspace] Failed to create DXGIFactory1"sv;
++        return -1;
++      }
++      adapter_t::pointer adapter_p;
++      for (UINT x = 0; f->EnumAdapters1(x, &adapter_p) != DXGI_ERROR_NOT_FOUND; ++x) {
++        adapter_t a {adapter_p};
++        DXGI_ADAPTER_DESC1 ad;
++        a->GetDesc1(&ad);
++        output_t::pointer output_p;
++        for (UINT y = 0; a->EnumOutputs(y, &output_p) != DXGI_ERROR_NOT_FOUND; ++y) {
++          output_t o {output_p};
++          DXGI_OUTPUT_DESC od;
++          o->GetDesc(&od);
++          if (od.AttachedToDesktop) {
++            found.push_back({od.DeviceName, od.DesktopCoordinates, od.Rotation, ad.AdapterLuid, ad.Description});
++          }
++        }
++      }
++    }
++    if (found.empty()) {
++      BOOST_LOG(error) << "[workspace] No outputs attached to the desktop"sv;
++      return -1;
++    }
++
++    if (!workspace_region_from_file(region)) {
++      region = found[0].rect;
++      for (const auto &o : found) {
++        region = {std::min(region.left, o.rect.left), std::min(region.top, o.rect.top), std::max(region.right, o.rect.right), std::max(region.bottom, o.rect.bottom)};
++      }
++    }
++
++    // One adapter captures: the configured one, else the one with the most of the region.
++    auto wanted_adapter = utf_utils::from_utf8(config::video.adapter_name);
++    std::optional<LUID> luid;
++    long long best = -1;
++    for (const auto &o : found) {
++      RECT ix;
++      if (!rect_intersect(o.rect, region, ix)) {
++        continue;
++      }
++      if (!wanted_adapter.empty()) {
++        if (o.adapter_desc == wanted_adapter) {
++          luid = o.adapter;
++          break;
++        }
++        continue;
++      }
++      // Sum each adapter's area in the region.
++      long long area = 0;
++      for (const auto &p : found) {
++        RECT pix;
++        if (p.adapter.LowPart == o.adapter.LowPart && p.adapter.HighPart == o.adapter.HighPart && rect_intersect(p.rect, region, pix)) {
++          area += (long long) (pix.right - pix.left) * (pix.bottom - pix.top);
++        }
++      }
++      if (area > best) {
++        best = area;
++        luid = o.adapter;
++      }
++    }
++    if (!luid) {
++      BOOST_LOG(error) << "[workspace] No output "sv << (wanted_adapter.empty() ? ""sv : "of adapter_name "sv) << "inside the region"sv;
++      return -1;
++    }
++
++    // The outputs to capture: inside the region, on that adapter, not rotated.
++    std::vector<const found_t *> use;
++    for (const auto &o : found) {
++      RECT ix;
++      if (!rect_intersect(o.rect, region, ix)) {
++        continue;
++      }
++      const auto name = utf_utils::to_utf8(o.device_name);
++      if (o.adapter.LowPart != luid->LowPart || o.adapter.HighPart != luid->HighPart) {
++        BOOST_LOG(warning) << "[workspace] "sv << name << " is on another GPU ("sv << utf_utils::to_utf8(o.adapter_desc) << "): it stays black"sv;
++        continue;
++      }
++      if (o.rotation != DXGI_MODE_ROTATION_IDENTITY && o.rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
++        BOOST_LOG(warning) << "[workspace] "sv << name << " is rotated, which workspace capture doesn't support yet: it stays black"sv;
++        continue;
++      }
++      use.push_back(&o);
++    }
++    if (use.empty()) {
++      BOOST_LOG(error) << "[workspace] No capturable output inside the region"sv;
++      return -1;
++    }
++
++    // The first output sets up the device, its duplication and the cursor (as a single display would).
++    if (display_ddup_vram_t::init(config, utf_utils::to_utf8(use[0]->device_name))) {
++      return -1;
++    }
++    auto refresh = display_refresh_rate;
++
++    for (std::size_t i = 0; i < use.size(); ++i) {
++      auto part = std::make_unique<part_t>();
++      part->rect = use[i]->rect;
++      part->name = utf_utils::to_utf8(use[i]->device_name);
++      if (i == 0) {
++        part->dup = &dup;
++      } else {
++        // Find the output on the device's adapter and duplicate it.
++        output_t::pointer output_p;
++        for (UINT y = 0; adapter->EnumOutputs(y, &output_p) != DXGI_ERROR_NOT_FOUND; ++y) {
++          output_t o {output_p};
++          DXGI_OUTPUT_DESC od;
++          o->GetDesc(&od);
++          if (use[i]->device_name == od.DeviceName) {
++            part->output = std::move(o);
++            break;
++          }
++        }
++        if (!part->output) {
++          BOOST_LOG(warning) << "[workspace] "sv << part->name << " disappeared: it stays black"sv;
++          continue;
++        }
++        part->own_dup = std::make_unique<duplication_t>();
++        // duplication_t::init duplicates display->output.
++        std::swap(output, part->output);
++        const int status = part->own_dup->init(this, config);
++        std::swap(output, part->output);
++        if (status) {
++          BOOST_LOG(warning) << "[workspace] can't duplicate "sv << part->name << ": it stays black"sv;
++          continue;
++        }
++        part->dup = part->own_dup.get();
++        if ((double) display_refresh_rate.Numerator / display_refresh_rate.Denominator > (double) refresh.Numerator / refresh.Denominator) {
++          refresh = display_refresh_rate;
++        }
++      }
++      BOOST_LOG(info) << "[workspace] "sv << part->name << ' ' << (part->rect.right - part->rect.left) << 'x' << (part->rect.bottom - part->rect.top)
++                      << '+' << part->rect.left << '+' << part->rect.top;
++      parts.push_back(std::move(part));
++    }
++
++    // The fastest output paces the capture.
++    display_refresh_rate = refresh;
++    const double hz = (double) refresh.Numerator / refresh.Denominator;
++    display_refresh_rate_rounded = lround(hz);
++
++    // The image is the region; the mouse maps onto it (offsets from the virtual desktop's origin).
++    width = region.right - region.left;
++    height = region.bottom - region.top;
++    width_before_rotation = width;
++    height_before_rotation = height;
++    display_rotation = DXGI_MODE_ROTATION_IDENTITY;
++    offset_x = region.left - GetSystemMetrics(SM_XVIRTUALSCREEN);
++    offset_y = region.top - GetSystemMetrics(SM_YVIRTUALSCREEN);
++    capture_format = DXGI_FORMAT_B8G8R8A8_UNORM;
++
++    D3D11_TEXTURE2D_DESC t {};
++    t.Width = width;
++    t.Height = height;
++    t.MipLevels = 1;
++    t.ArraySize = 1;
++    t.SampleDesc.Count = 1;
++    t.Usage = D3D11_USAGE_DEFAULT;
++    t.Format = capture_format;
++    t.BindFlags = D3D11_BIND_RENDER_TARGET;
++    if (FAILED(device->CreateTexture2D(&t, nullptr, &canvas)) || FAILED(device->CreateRenderTargetView(canvas.get(), nullptr, &canvas_rt))) {
++      BOOST_LOG(error) << "[workspace] Failed to create the "sv << width << 'x' << height << " canvas"sv;
++      return -1;
++    }
++    // Gaps and outputs that can't be captured stay black.
++    const std::array<float, 4> black {0.0f, 0.0f, 0.0f, 1.0f};
++    device_ctx->ClearRenderTargetView(canvas_rt.get(), black.data());
++
++    BOOST_LOG(info) << "[workspace] "sv << parts.size() << " outputs -> "sv << width << 'x' << height << " at "sv << hz << " Hz"sv;
++    return 0;
++  }
++
++  /**
++   * @brief Take one output's next frame (if any) into the canvas, and its cursor updates.
++   */
++  capture_e display_workspace_vram_t::acquire(part_t &part, std::chrono::milliseconds timeout, bool &frame_updated, bool &mouse_updated, LONGLONG &qpc) {
++    DXGI_OUTDUPL_FRAME_INFO frame_info;
++    resource_t::pointer res_p {};
++    auto status = part.dup->next_frame(frame_info, timeout, &res_p);
++    resource_t res {res_p};
++    if (status != capture_e::ok) {
++      return status;
++    }
++    auto release = util::fail_guard([&]() {
++      part.dup->release_frame();
++    });
++
++    qpc = std::max({qpc, frame_info.LastPresentTime.QuadPart, frame_info.LastMouseUpdateTime.QuadPart});
++
++    if (frame_info.PointerShapeBufferSize > 0) {
++      DXGI_OUTDUPL_POINTER_SHAPE_INFO shape_info {};
++      util::buffer_t<std::uint8_t> img_data {frame_info.PointerShapeBufferSize};
++      UINT dummy;
++      if (FAILED(part.dup->dup->GetFramePointerShape(img_data.size(), std::begin(img_data), &dummy, &shape_info))) {
++        BOOST_LOG(error) << "[workspace] Failed to get new pointer shape"sv;
++        return capture_e::capture_error;
++      }
++      auto alpha_img = make_cursor_alpha_image(img_data, shape_info);
++      auto xor_img = make_cursor_xor_image(img_data, shape_info);
++      if (!set_cursor_texture(device.get(), cursor_alpha, std::move(alpha_img), shape_info) ||
++          !set_cursor_texture(device.get(), cursor_xor, std::move(xor_img), shape_info)) {
++        return capture_e::capture_error;
++      }
++      mouse_updated = true;
++    }
++
++    if (frame_info.LastMouseUpdateTime.QuadPart) {
++      part.pointer_visible = frame_info.PointerPosition.Visible;
++      part.pointer = frame_info.PointerPosition.Position;
++      mouse_updated = true;
++    }
++
++    if (frame_info.LastPresentTime.QuadPart) {
++      texture2d_t src;
++      if (FAILED(res->QueryInterface(IID_ID3D11Texture2D, (void **) &src))) {
++        BOOST_LOG(error) << "[workspace] Couldn't query the frame's texture"sv;
++        return capture_e::capture_error;
++      }
++      D3D11_TEXTURE2D_DESC desc;
++      src->GetDesc(&desc);
++      if ((LONG) desc.Width != part.rect.right - part.rect.left || (LONG) desc.Height != part.rect.bottom - part.rect.top) {
++        BOOST_LOG(info) << "[workspace] "sv << part.name << " changed size: reinitializing"sv;
++        return capture_e::reinit;
++      }
++      if (desc.Format != capture_format) {
++        BOOST_LOG(info) << "[workspace] "sv << part.name << " changed format ["sv << dxgi_format_to_string(desc.Format) << "]: reinitializing"sv;
++        return capture_e::reinit;
++      }
++      RECT ix;
++      if (rect_intersect(part.rect, region, ix)) {
++        D3D11_BOX box {(UINT) (ix.left - part.rect.left), (UINT) (ix.top - part.rect.top), 0, (UINT) (ix.right - part.rect.left), (UINT) (ix.bottom - part.rect.top), 1};
++        device_ctx->CopySubresourceRegion(canvas.get(), 0, ix.left - region.left, ix.top - region.top, 0, src.get(), 0, &box);
++      }
++      frame_updated = true;
++    }
++    return capture_e::ok;
++  }
++
++  capture_e display_workspace_vram_t::snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) {
++    bool frame_updated = false;
++    bool mouse_updated = false;
++    LONGLONG qpc = 0;
++
++    auto poll_all = [&](std::size_t skip) -> capture_e {
++      for (std::size_t i = 0; i < parts.size(); ++i) {
++        if (i == skip) {
++          continue;
++        }
++        auto status = acquire(*parts[i], 0ms, frame_updated, mouse_updated, qpc);
++        if (status != capture_e::ok && status != capture_e::timeout) {
++          return status;
++        }
++      }
++      return capture_e::ok;
++    };
++
++    // Whatever changed since the last call; if nothing, block on one output at
++    // a time (a short slice each, so a change on any output is seen quickly).
++    const auto deadline = std::chrono::steady_clock::now() + timeout;
++    while (true) {
++      if (auto status = poll_all(parts.size()); status != capture_e::ok) {
++        return status;
++      }
++      if (frame_updated || mouse_updated) {
++        break;
++      }
++      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
++      if (left <= 0ms) {
++        return capture_e::timeout;
++      }
++      const auto slice = parts.size() == 1 ? left : std::min(left, 2ms);
++      const auto i = wait_index++ % parts.size();
++      auto status = acquire(*parts[i], slice, frame_updated, mouse_updated, qpc);
++      if (status != capture_e::ok && status != capture_e::timeout) {
++        return status;
++      }
++      if (frame_updated || mouse_updated) {
++        // Take the others' changes into the same image.
++        if (status = poll_all(i); status != capture_e::ok) {
++          return status;
++        }
++        break;
++      }
++    }
++
++    // The cursor is on (at most) one output; move it into image coordinates.
++    bool pointer_visible = false;
++    for (const auto &part : parts) {
++      if (part->pointer_visible) {
++        const LONG x = part->pointer.x + part->rect.left - region.left;
++        const LONG y = part->pointer.y + part->rect.top - region.top;
++        cursor_alpha.set_pos(x, y, width, height, DXGI_MODE_ROTATION_IDENTITY, true);
++        cursor_xor.set_pos(x, y, width, height, DXGI_MODE_ROTATION_IDENTITY, true);
++        pointer_visible = true;
++        break;
++      }
++    }
++    if (!pointer_visible) {
++      cursor_alpha.visible = false;
++      cursor_xor.visible = false;
++    }
++
++    if (!pull_free_image_cb(img_out)) {
++      return capture_e::interrupted;
++    }
++    auto d3d_img = std::static_pointer_cast<img_d3d_t>(img_out);
++    if (complete_img(d3d_img.get(), false)) {
++      return capture_e::capture_error;
++    }
++    texture_lock_helper lock_helper(d3d_img->capture_mutex.get());
++    if (!lock_helper.lock()) {
++      BOOST_LOG(error) << "[workspace] Failed to lock capture texture"sv;
++      return capture_e::capture_error;
++    }
++    d3d_img->blank = false;
++    device_ctx->CopyResource(d3d_img->capture_texture.get(), canvas.get());
++
++    if (cursor_visible && pointer_visible) {
++      device_ctx->VSSetShader(cursor_vs.get(), nullptr, 0);
++      device_ctx->PSSetShader(cursor_ps.get(), nullptr, 0);
++      device_ctx->OMSetRenderTargets(1, &d3d_img->capture_rt, nullptr);
++      if (cursor_alpha.texture.get()) {
++        device_ctx->OMSetBlendState(blend_alpha.get(), nullptr, 0xFFFFFFFFu);
++        device_ctx->PSSetShaderResources(0, 1, &cursor_alpha.input_res);
++        device_ctx->RSSetViewports(1, &cursor_alpha.cursor_view);
++        device_ctx->Draw(3, 0);
++      }
++      if (cursor_xor.texture.get()) {
++        device_ctx->OMSetBlendState(blend_invert.get(), nullptr, 0x00FFFFFFu);
++        device_ctx->PSSetShaderResources(0, 1, &cursor_xor.input_res);
++        device_ctx->RSSetViewports(1, &cursor_xor.cursor_view);
++        device_ctx->Draw(3, 0);
++      }
++      device_ctx->OMSetBlendState(blend_disable.get(), nullptr, 0xFFFFFFFFu);
++      ID3D11RenderTargetView *empty_rt = nullptr;
++      device_ctx->OMSetRenderTargets(1, &empty_rt, nullptr);
++      device_ctx->RSSetViewports(0, nullptr);
++      ID3D11ShaderResourceView *empty_srv = nullptr;
++      device_ctx->PSSetShaderResources(0, 1, &empty_srv);
++    }
++
++    if (qpc) {
++      img_out->frame_timestamp = std::chrono::steady_clock::now() - qpc_time_difference(qpc_counter(), qpc);
++    } else {
++      img_out->frame_timestamp = std::chrono::steady_clock::now();
++    }
++    return capture_e::ok;
++  }
++
++  capture_e display_workspace_vram_t::release_snapshot() {
++    // acquire() lets every frame go once it's copied.
++    return capture_e::ok;
++  }
++
+   /**
+    * @brief Initialize global D3D11 desktop duplication support.
+    */
+-- 
+2.56.1
+

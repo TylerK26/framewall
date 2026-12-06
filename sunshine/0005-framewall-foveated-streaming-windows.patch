@@ -1,0 +1,484 @@
+From 0f23d7b7aead55e92553f2cfe7f298ca6fba3a8c Mon Sep 17 00:00:00 2001
+From: framewall <framewall@localhost>
+Date: Sat, 5 Dec 2026 21:11:19 -0800
+Subject: [PATCH 5/5] framewall: foveated streaming on Windows (D3D11
+ converter)
+
+Moves framewall_fovea.h and framewall_fovea_math.h to src/ (the UDP
+listener now also builds with Winsock) and turns the encoder loop's
+re-convert-on-gaze-change on for Windows too. The D3D11 converter warps
+the capture like the GL one: with a recent request from framewall-vr and
+a stream smaller than the capture, NV12/P010 frames are drawn whole by
+framewall_fovea_{y,uv}_ps.hlsl (fovea at full resolution, the rest
+squeezed, the fovea centre in a 16-row strip under the picture).
+---
+ src/{platform/linux => }/framewall_fovea.h    |  37 ++++--
+ .../linux => }/framewall_fovea_math.h         |   2 +-
+ src/platform/linux/graphics.cpp               |   2 +-
+ src/platform/windows/display_vram.cpp         | 117 +++++++++++++++++-
+ src/video.cpp                                 |  17 +--
+ .../directx/framewall_fovea_uv_ps.hlsl        |  15 +++
+ .../shaders/directx/framewall_fovea_y_ps.hlsl |  15 +++
+ .../directx/include/framewall_fovea.hlsl      |  59 +++++++++
+ 8 files changed, 241 insertions(+), 23 deletions(-)
+ rename src/{platform/linux => }/framewall_fovea.h (81%)
+ rename src/{platform/linux => }/framewall_fovea_math.h (97%)
+ create mode 100644 src_assets/windows/assets/shaders/directx/framewall_fovea_uv_ps.hlsl
+ create mode 100644 src_assets/windows/assets/shaders/directx/framewall_fovea_y_ps.hlsl
+ create mode 100644 src_assets/windows/assets/shaders/directx/include/framewall_fovea.hlsl
+
+diff --git a/src/platform/linux/framewall_fovea.h b/src/framewall_fovea.h
+similarity index 81%
+rename from src/platform/linux/framewall_fovea.h
+rename to src/framewall_fovea.h
+index 40c3f216..b340f717 100644
+--- a/src/platform/linux/framewall_fovea.h
++++ b/src/framewall_fovea.h
+@@ -1,5 +1,5 @@
+ /**
+- * @file src/platform/linux/framewall_fovea.h
++ * @file src/framewall_fovea.h
+  * @brief framewall foveated streaming: the fovea the headset asks for.
+  *
+  * With SUNSHINE_FOVEATION_PORT set, Sunshine listens on that UDP port for
+@@ -18,16 +18,22 @@
+ 
+ #include "framewall_fovea_math.h"
+ 
+-#include <arpa/inet.h>
+ #include <atomic>
+ #include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <mutex>
+-#include <netinet/in.h>
+-#include <sys/socket.h>
+ #include <thread>
+-#include <unistd.h>
++
++#ifdef _WIN32
++  #include <winsock2.h>
++  #include <ws2tcpip.h>
++#else
++  #include <arpa/inet.h>
++  #include <netinet/in.h>
++  #include <sys/socket.h>
++  #include <unistd.h>
++#endif
+ 
+ namespace fwfovea {
+ 
+@@ -72,13 +78,28 @@ namespace fwfovea {
+       if (port <= 0 || port > 65535) {
+         return;
+       }
+-      const int s = socket(AF_INET6, SOCK_DGRAM, 0);
++#ifdef _WIN32
++      using sock_t = SOCKET;
++      WSADATA wsa;
++      WSAStartup(MAKEWORD(2, 2), &wsa);  // reference counted: harmless if Sunshine already did
++      const sock_t s = socket(AF_INET6, SOCK_DGRAM, 0);
++      if (s == INVALID_SOCKET) {
++        std::fprintf(stderr, "framewall foveation: socket failed (%d)\n", WSAGetLastError());
++        return;
++      }
++      const auto close = [](sock_t fd) {
++        closesocket(fd);
++      };
++#else
++      using sock_t = int;
++      const sock_t s = socket(AF_INET6, SOCK_DGRAM, 0);
+       if (s < 0) {
+         std::perror("framewall foveation: socket");
+         return;
+       }
++#endif
+       int off = 0;
+-      setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);  // IPv4 too
++      setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char *>(&off), sizeof off);  // IPv4 too
+       sockaddr_in6 addr {};
+       addr.sin6_family = AF_INET6;
+       addr.sin6_addr = in6addr_any;
+@@ -91,7 +112,7 @@ namespace fwfovea {
+       std::thread([s] {
+         char buf[128];
+         while (true) {
+-          const ssize_t n = recv(s, buf, sizeof buf - 1, 0);
++          const auto n = recv(s, buf, int(sizeof buf - 1), 0);
+           if (n <= 0) {
+             continue;
+           }
+diff --git a/src/platform/linux/framewall_fovea_math.h b/src/framewall_fovea_math.h
+similarity index 97%
+rename from src/platform/linux/framewall_fovea_math.h
+rename to src/framewall_fovea_math.h
+index 389d175e..fd1b26e2 100644
+--- a/src/platform/linux/framewall_fovea_math.h
++++ b/src/framewall_fovea_math.h
+@@ -12,7 +12,7 @@
+ // headset undoes exactly the warp of each frame whatever the encoder does.
+ //
+ // This file is shared: framewall's vr/src/fovea_math.h and the Sunshine patch
+-// (sunshine/0003-*.patch: src/platform/linux/framewall_fovea_math.h) must stay
++// (sunshine/0003-*.patch, moved to src/framewall_fovea_math.h by 0005) must stay
+ // identical.
+ //
+ // Copyright (C) 2026 framewall contributors. GPL-3.0-or-later.
+diff --git a/src/platform/linux/graphics.cpp b/src/platform/linux/graphics.cpp
+index e95c4117..9eba85df 100644
+--- a/src/platform/linux/graphics.cpp
++++ b/src/platform/linux/graphics.cpp
+@@ -12,7 +12,7 @@
+ 
+ // local includes
+ #include "graphics.h"
+-#include "framewall_fovea.h"
++#include "src/framewall_fovea.h"
+ #include "src/file_handler.h"
+ #include "src/logging.h"
+ #include "src/video.h"
+diff --git a/src/platform/windows/display_vram.cpp b/src/platform/windows/display_vram.cpp
+index 314a6578..29527c18 100644
+--- a/src/platform/windows/display_vram.cpp
++++ b/src/platform/windows/display_vram.cpp
+@@ -27,6 +27,7 @@ extern "C" {
+ #include "display.h"
+ #include "misc.h"
+ #include "src/config.h"
++#include "src/framewall_fovea.h"
+ #include "src/logging.h"
+ #include "src/nvenc/nvenc_config.h"
+ #include "src/nvenc/nvenc_dynamic_factory.h"
+@@ -153,6 +154,8 @@ namespace platf::dxgi {
+   blob_t cursor_ps_hlsl;  ///< Cursor ps hlsl.
+   blob_t cursor_ps_normalize_white_hlsl;  ///< Cursor ps normalize white hlsl.
+   blob_t cursor_vs_hlsl;  ///< Cursor vs hlsl.
++  blob_t framewall_fovea_y_ps_hlsl;  ///< framewall foveation: Y plane.
++  blob_t framewall_fovea_uv_ps_hlsl;  ///< framewall foveation: UV plane.
+ 
+   fp16_transfer_e select_fp16_transfer(DXGI_FORMAT format, bool hdr, bool gamma_encoded_sdr) {
+     using enum fp16_transfer_e;
+@@ -551,8 +554,12 @@ namespace platf::dxgi {
+           rtvs_cleared = true;
+         }
+ 
+-        // Draw captured frame
+-        draw(img_ctx.encoder_input_res, out_Y_or_YUV_viewports, out_UV_viewport);
++        // Draw captured frame (framewall: warped around the headset's gaze, filling the frame)
++        if (apply_fovea(img)) {
++          draw_fovea(img_ctx.encoder_input_res);
++        } else {
++          draw(img_ctx.encoder_input_res, out_Y_or_YUV_viewports, out_UV_viewport);
++        }
+ 
+         // Release encoder mutex to allow capture code to reuse this image
+         img_ctx.encoder_mutex->ReleaseSync(0);
+@@ -700,12 +707,29 @@ namespace platf::dxgi {
+           return -1;
+       }
+ 
+-#undef create_vertex_shader_helper
+-#undef create_pixel_shader_helper
+-
+       auto out_width = width;
+       auto out_height = height;
+ 
++      // framewall foveation (NV12 / P010 only): the whole frame, its shaders and parameters.
++      frame_width = width;
++      frame_height = height;
++      if (format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010) {
++        create_pixel_shader_helper(framewall_fovea_y_ps_hlsl, fovea_Y_ps);
++        create_pixel_shader_helper(framewall_fovea_uv_ps_hlsl, fovea_UV_ps);
++        D3D11_BUFFER_DESC desc {};
++        desc.ByteWidth = sizeof(fovea_params_t);
++        desc.Usage = D3D11_USAGE_DYNAMIC;
++        desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
++        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++        if (FAILED(status = device->CreateBuffer(&desc, nullptr, &fovea_params))) {
++          BOOST_LOG(error) << "Failed to create the foveation constant buffer: " << util::log_hex(status);
++          return -1;
++        }
++      }
++
++#undef create_vertex_shader_helper
++#undef create_pixel_shader_helper
++
+       float in_width = display->width;
+       float in_height = display->height;
+ 
+@@ -1068,6 +1092,87 @@ namespace platf::dxgi {
+       return resource_view;
+     }
+ 
++    /**
++     * @brief framewall foveation parameters (fovea_cbuffer in framewall_fovea.hlsl).
++     */
++    struct fovea_params_t {
++      float x[4];  ///< Source size, picture size, fovea start, fovea size (pixels), horizontally.
++      float y[4];  ///< The same, vertically.
++      float d[4];  ///< Picture pixels before the fovea (x, y), frame rows, picture rows.
++      int32_t bits[4];  ///< Strip bits 0-23 and 24-47.
++    };
++
++    /**
++     * @brief Set this frame's warp, if the headset asks for foveation and it applies.
++     *
++     * @param img The image about to be converted.
++     * @return True if the frame is to be warped (draw_fovea()).
++     */
++    bool apply_fovea(const img_d3d_t &img) {
++      fwfovea::request_t r;
++      constexpr int strip = fwfovea::kStripRows;
++      const int pic_h = frame_height - strip;
++      const bool on = fovea_Y_ps && fovea_UV_ps && img.format != DXGI_FORMAT_R16G16B16A16_FLOAT && fwfovea::current(r) &&
++                      frame_width >= fwfovea::kBits * fwfovea::kBlock && frame_width < display->width && pic_h > 0 &&
++                      pic_h < display->height;
++      if (on != fov_was_on) {
++        fov_was_on = on;
++        if (on) {
++          BOOST_LOG(info) << "[framewall] foveated: "sv << display->width << 'x' << display->height << " -> "sv << frame_width << 'x' << pic_h
++                          << " + "sv << strip << " rows, fovea "sv << r.fx << 'x' << r.fy;
++        } else {
++          BOOST_LOG(info) << "[framewall] foveation off"sv;
++          rtvs_cleared = false;  // the letterbox bars come back: clear them again
++        }
++      }
++      if (!on) {
++        return false;
++      }
++      const auto ax = fwfovea::axis(display->width, frame_width, r.fx, r.cx);
++      const auto ay = fwfovea::axis(display->height, pic_h, r.fy, r.cy);
++      const std::uint64_t bits = fwfovea::pack(r.cx, r.cy);
++      const fovea_params_t p {
++        {float(ax.S), float(ax.D), float(ax.a), float(ax.F)},
++        {float(ay.S), float(ay.D), float(ay.a), float(ay.F)},
++        {float(ax.dl), float(ay.dl), float(frame_height), float(pic_h)},
++        {int32_t(bits & 0xffffff), int32_t((bits >> 24) & 0xffffff), 0, 0},
++      };
++      D3D11_MAPPED_SUBRESOURCE mapped;
++      if (FAILED(device_ctx->Map(fovea_params.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
++        return false;
++      }
++      std::memcpy(mapped.pData, &p, sizeof p);
++      device_ctx->Unmap(fovea_params.get(), 0);
++      return true;
++    }
++
++    /**
++     * @brief Convert a captured image warped by apply_fovea(): the Y and UV planes, the whole frame.
++     */
++    void draw_fovea(shader_res_t &input) {
++      device_ctx->PSSetShaderResources(0, 1, &input);
++      device_ctx->PSSetConstantBuffers(1, 1, &fovea_params);
++
++      device_ctx->OMSetRenderTargets(1, &out_Y_or_YUV_rtv, nullptr);
++      device_ctx->VSSetShader(convert_Y_or_YUV_vs.get(), nullptr, 0);
++      device_ctx->PSSetShader(fovea_Y_ps.get(), nullptr, 0);
++      device_ctx->RSSetViewports(1, &out_Y_or_YUV_viewports_for_clear[0]);
++      device_ctx->Draw(3, 0);
++
++      device_ctx->OMSetRenderTargets(1, &out_UV_rtv, nullptr);
++      device_ctx->VSSetShader(convert_UV_vs.get(), nullptr, 0);
++      device_ctx->PSSetShader(fovea_UV_ps.get(), nullptr, 0);
++      device_ctx->RSSetViewports(1, &out_UV_viewport_for_clear);
++      device_ctx->Draw(3, 0);
++    }
++
++    ps_t fovea_Y_ps;  ///< framewall foveation: Y plane.
++    ps_t fovea_UV_ps;  ///< framewall foveation: UV plane.
++    buf_t fovea_params;  ///< framewall foveation: fovea_params_t.
++    int frame_width = 0;  ///< Encoder frame width (the stream).
++    int frame_height = 0;  ///< Encoder frame height.
++    bool fov_was_on = false;  ///< For logging the switch.
++
+     ::video::color_t *color_p;  ///< Color p.
+ 
+     buf_t subsample_offset;  ///< Subsample offset.
+@@ -2596,6 +2701,8 @@ namespace platf::dxgi {
+     compile_pixel_shader_helper(cursor_ps);
+     compile_pixel_shader_helper(cursor_ps_normalize_white);
+     compile_vertex_shader_helper(cursor_vs);
++    compile_pixel_shader_helper(framewall_fovea_y_ps);
++    compile_pixel_shader_helper(framewall_fovea_uv_ps);
+ 
+     BOOST_LOG(info) << "Compiled shaders"sv;
+ 
+diff --git a/src/video.cpp b/src/video.cpp
+index e8942d33..57ece28a 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -38,8 +38,9 @@ extern "C" {
+ #include "video.h"
+ #include "video_capture_groups.h"
+ 
+-#ifdef __linux__
+-  #include "platform/linux/framewall_fovea.h"
++#if defined(__linux__) || defined(_WIN32)
++  #include "framewall_fovea.h"
++  #define FRAMEWALL_FOVEA 1
+ #endif
+ 
+ #ifdef _WIN32
+@@ -2762,7 +2763,7 @@ namespace video {
+       }
+     }
+ 
+-#ifdef __linux__
++#ifdef FRAMEWALL_FOVEA
+     // framewall foveation: the last captured image, re-converted when the fovea
+     // moves (a still desktop sends no new images).
+     std::shared_ptr<platf::img_t> last_img;
+@@ -2792,7 +2793,7 @@ namespace video {
+ 
+       // Encode at a minimum FPS to avoid image quality issues with static content
+       if (!requested_idr_frame || images->peek()) {
+-#ifdef __linux__
++#ifdef FRAMEWALL_FOVEA
+         // Foveated: wake often, to follow the eyes within a few ms.
+         const bool foveated = fwfovea::active();
+         const auto wait = foveated ? std::min<std::chrono::duration<double, std::milli>>(max_frametime, std::chrono::milliseconds(4)) : max_frametime;
+@@ -2805,14 +2806,14 @@ namespace video {
+             BOOST_LOG(error) << "Could not convert image"sv;
+             return;
+           }
+-#ifdef __linux__
++#ifdef FRAMEWALL_FOVEA
+           last_img = img;
+           fovea_gen = fwfovea::generation();
+ #endif
+         } else if (!images->running()) {
+           break;
+         }
+-#ifdef __linux__
++#ifdef FRAMEWALL_FOVEA
+         else if (foveated && !shutdown_event->peek() && !reinit_event.peek()) {
+           if (const auto gen = fwfovea::generation(); gen != fovea_gen && last_img) {
+             fovea_gen = gen;
+@@ -2837,7 +2838,7 @@ namespace video {
+       //
+       // Ensure that this check occurs as close as possible to the encode call to prevent packets
+       // in flight after encoder teardown.
+-#ifdef __linux__
++#ifdef FRAMEWALL_FOVEA
+       if (reinit_event.peek() || shutdown_event->peek()) {
+         last_img.reset();  // the capture side's reinit waits for every image to be let go
+       }
+@@ -2850,7 +2851,7 @@ namespace video {
+         BOOST_LOG(error) << "Could not encode video packet"sv;
+         return;
+       }
+-#ifdef __linux__
++#ifdef FRAMEWALL_FOVEA
+       last_encode = std::chrono::steady_clock::now();
+ #endif
+ 
+diff --git a/src_assets/windows/assets/shaders/directx/framewall_fovea_uv_ps.hlsl b/src_assets/windows/assets/shaders/directx/framewall_fovea_uv_ps.hlsl
+new file mode 100644
+index 00000000..687a41bd
+--- /dev/null
++++ b/src_assets/windows/assets/shaders/directx/framewall_fovea_uv_ps.hlsl
+@@ -0,0 +1,15 @@
++// framewall foveated streaming: the interleaved UV plane (NV12 / P010), SDR input.
++#include "include/framewall_fovea.hlsl"
++
++float2 main_ps(fovea_ps_in input) : SV_Target
++{
++    // This chroma sample covers 2x2 picture pixels around c.
++    float2 c = input.pos.xy * 2.0;
++    if (c.y >= fov_d.w) {  // the strip: neutral chroma
++        return float2(0.5, 0.5);
++    }
++    float3 rgb = saturate((fov_sample(c + float2(-0.5, -0.5)) + fov_sample(c + float2(0.5, 0.5))) * 0.5);
++    float u = dot(color_vec_u.xyz, rgb) + color_vec_u.w;
++    float v = dot(color_vec_v.xyz, rgb) + color_vec_v.w;
++    return float2(u * range_uv.x + range_uv.y, v * range_uv.x + range_uv.y);
++}
+diff --git a/src_assets/windows/assets/shaders/directx/framewall_fovea_y_ps.hlsl b/src_assets/windows/assets/shaders/directx/framewall_fovea_y_ps.hlsl
+new file mode 100644
+index 00000000..34ce65a7
+--- /dev/null
++++ b/src_assets/windows/assets/shaders/directx/framewall_fovea_y_ps.hlsl
+@@ -0,0 +1,15 @@
++// framewall foveated streaming: the Y plane (NV12 / P010), SDR input.
++#include "include/framewall_fovea.hlsl"
++
++float main_ps(fovea_ps_in input) : SV_Target
++{
++    float2 d = input.pos.xy;  // row 0 = the top of the picture
++    if (d.y >= fov_d.w) {     // the strip: one bit per 16x16 block
++        int i = int(d.x) / 16;
++        int bit = i < 24 ? (fov_bits.x >> i) & 1 : (i < 48 ? (fov_bits.y >> (i - 24)) & 1 : 0);
++        return bit == 1 ? 0.8 : 0.2;
++    }
++    float3 rgb = saturate(fov_sample(d));
++    float y = dot(color_vec_y.xyz, rgb) + color_vec_y.w;
++    return y * range_y.x + range_y.y;
++}
+diff --git a/src_assets/windows/assets/shaders/directx/include/framewall_fovea.hlsl b/src_assets/windows/assets/shaders/directx/include/framewall_fovea.hlsl
+new file mode 100644
+index 00000000..538a4ce0
+--- /dev/null
++++ b/src_assets/windows/assets/shaders/directx/include/framewall_fovea.hlsl
+@@ -0,0 +1,59 @@
++// framewall foveated streaming (see src/framewall_fovea.h): the warp, as in
++// src/framewall_fovea_math.h and the OpenGL shaders (ConvertY.frag,
++// ConvertUV.frag). Each destination pixel samples its warped source position;
++// rows from fov_d.w down are the metadata strip.
++
++Texture2D image : register(t0);
++SamplerState def_sampler : register(s0);
++
++cbuffer color_matrix_cbuffer : register(b0) {
++    float4 color_vec_y;
++    float4 color_vec_u;
++    float4 color_vec_v;
++    float2 range_y;
++    float2 range_uv;
++};
++
++cbuffer fovea_cbuffer : register(b1) {
++    float4 fov_x;    // source size, picture size, fovea start, fovea size (pixels)
++    float4 fov_y;
++    float4 fov_d;    // picture pixels before the fovea (x, y), frame rows, picture rows
++    int4 fov_bits;   // strip bits 0-23 and 24-47
++};
++
++struct fovea_ps_in {
++    float4 pos : SV_Position;   // destination pixel centre (render target pixels)
++};
++
++float fov_src(float d, float4 p, float dl) {
++    float dr = p.y - dl - p.w;
++    float sr = p.x - p.z - p.w;
++    if (d < dl) return dl > 0.0 ? d * p.z / dl : 0.0;
++    if (d < dl + p.w) return p.z + (d - dl);
++    return p.z + p.w + (dr > 0.0 ? (d - dl - p.w) * sr / dr : 0.0);
++}
++
++// Source pixels per destination pixel at d.
++float fov_step(float d, float4 p, float dl) {
++    if (d < dl) return dl > 0.0 ? p.z / dl : 1.0;
++    if (d < dl + p.w) return 1.0;
++    float dr = p.y - dl - p.w;
++    return dr > 0.0 ? (p.x - p.z - p.w) / dr : 1.0;
++}
++
++float3 fov_tap(float2 s, float2 size) {
++    return image.SampleLevel(def_sampler, s / size, 0).rgb;
++}
++
++float3 fov_sample(float2 d) {
++    float2 size = float2(fov_x.x, fov_y.x);
++    float2 s = float2(fov_src(d.x, fov_x, fov_d.x), fov_src(d.y, fov_y, fov_d.y));
++    float2 st = float2(fov_step(d.x, fov_x, fov_d.x), fov_step(d.y, fov_y, fov_d.y));
++    if (max(st.x, st.y) < 1.25) {
++        return fov_tap(s, size);
++    }
++    // Squeezed: average four bilinear taps over the pixel's footprint.
++    float2 o = st * 0.25;
++    return 0.25 * (fov_tap(s + float2(-o.x, -o.y), size) + fov_tap(s + float2(o.x, -o.y), size) +
++                   fov_tap(s + float2(-o.x, o.y), size) + fov_tap(s + float2(o.x, o.y), size));
++}
+-- 
+2.56.1
+
