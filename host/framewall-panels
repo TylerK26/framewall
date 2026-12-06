@@ -8,7 +8,7 @@
 # saves the values to its settings file on the headset, so they stay.
 #
 # framewall-vr connects to this window (TCP, Sunshine's PORT + 5 from
-# ~/.config/framewall/config), so it can be opened before or after the
+# framewall's config.toml), so it can be opened before or after the
 # stream starts. The link is TLS with Moonlight's pairing: this window shows
 # Sunshine's certificate (which the headset checks against the one it paired
 # with) and accepts only headsets whose client certificate Sunshine paired.
@@ -21,8 +21,11 @@
 import argparse
 import json
 import os
-import re
 import sys
+
+# framewall's host package lives next to this file (installed together).
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from framewall_host import config as fw_config  # noqa: E402
 
 try:
     from PySide6.QtCore import QCryptographicHash, Qt
@@ -39,20 +42,19 @@ except ImportError:
     from PyQt6.QtWidgets import (QApplication, QCheckBox, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
                                  QLabel, QPushButton, QSlider, QVBoxLayout, QWidget)
 
-DEFAULT_PORT = 48389  # Sunshine base port, as in host/config.example
 # Defaults, as in client/framewall-vr.conf.example.
 DEFAULTS = {"SIZE": 1.0, "DISTANCE": 1.5, "HEIGHT": -0.1, "GAP": 0.03}
 
 
-def config_home():
-    return os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+def sunshine_dir():
+    return str(fw_config.load().sunshine_dir)
 
 
 def sunshine_conf():
     """framewall's sunshine.conf as a dict (KEY = VALUE lines)."""
     out = {}
     try:
-        with open(os.path.join(config_home(), "framewall", "sunshine", "sunshine.conf")) as f:
+        with open(os.path.join(sunshine_dir(), "sunshine.conf")) as f:
             for line in f:
                 k, eq, v = line.partition("=")
                 if eq and not k.strip().startswith("#"):
@@ -64,8 +66,10 @@ def sunshine_conf():
 
 def sunshine_identity(conf):
     """Sunshine's certificate and key (PEM bytes): `cert` and `pkey` from its
-    config, relative to Sunshine's config directory, else its defaults."""
-    base = os.path.join(config_home(), "sunshine")
+    config, relative to Sunshine's config directory, else its defaults. (On
+    Linux framewall's Sunshine shares ~/.config/sunshine's identity; on
+    Windows sunshine.conf names files in framewall's folder.)"""
+    base = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "sunshine")
     paths = []
     for key, default in (("cert", "credentials/cacert.pem"), ("pkey", "credentials/cakey.pem")):
         paths.append(os.path.join(base, os.path.expanduser(conf.get(key) or default)))
@@ -75,7 +79,7 @@ def sunshine_identity(conf):
 
 def paired_digests(conf):
     """SHA-256 digests of the client certificates Sunshine has paired."""
-    path = conf.get("file_state") or os.path.join(config_home(), "framewall", "sunshine", "state.json")
+    path = conf.get("file_state") or os.path.join(sunshine_dir(), "state.json")
     try:
         with open(path) as f:
             state = json.load(f)
@@ -90,17 +94,11 @@ def paired_digests(conf):
 
 
 def sunshine_port():
-    """PORT from ~/.config/framewall/config (a bash file; only a plain number is understood)."""
-    conf = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "framewall", "config")
+    """Sunshine's base port from framewall's config."""
     try:
-        with open(conf) as f:
-            for line in f:
-                m = re.match(r'\s*PORT=["\']?(\d+)["\']?\s*(#.*)?$', line)
-                if m:
-                    return int(m.group(1))
-    except OSError:
-        pass
-    return DEFAULT_PORT
+        return fw_config.load().port
+    except (OSError, ValueError):
+        return fw_config.DEFAULT_PORT
 
 
 class Setting:

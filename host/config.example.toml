@@ -1,0 +1,80 @@
+# framewall host config (TOML). Linux: ~/.config/framewall/config.toml;
+# Windows: %APPDATA%\framewall\config.toml. After changing anything, run
+# `framewall install` again (pairing is kept). Settings left out keep the
+# defaults shown here.
+
+# How this PC shows up (in Moonlight, where you pair it, and in framewall-vr).
+# Default: "<computer name> wall".
+#name = "my-pc wall"
+
+# Sunshine base port. framewall's Sunshine is separate from any normal
+# Sunshine you run (default 47989), so pick a port range that doesn't clash.
+# Firewall: TCP port-5, port, port+5 (framewall-panels), port+21;
+# UDP port+6 (foveation), port+9..port+11, port+13. port+1 is the web UI,
+# for this PC only.
+port = 48389
+
+# The patched Sunshine. Default: ~/.local/opt/sunshine-wall/bin/sunshine
+# (sunshine/build.sh) on Linux; sunshine\sunshine.exe in framewall's folder
+# on Windows.
+#sunshine = "/path/to/sunshine"
+
+# Video encoder and GPU. auto (default) picks them each time the service
+# starts:
+#   Linux: the GPU KWin draws on (its screen buffers can only be read there),
+#     so a hybrid laptop works in any MUX mode:
+#       Intel / AMD -> vaapi; NVIDIA -> nvenc (Sunshine built with the CUDA
+#       toolkit, see sunshine/build.sh), else vulkan
+#   Windows: the GPU of the primary screen; the virtual monitors render
+#     there too, and Sunshine picks that GPU's encoder.
+# `framewall status` shows what it picked. Set these only to override:
+#   encoder  Linux: vaapi | nvenc | vulkan | software
+#            Windows: nvenc | amdvce | quicksync | software
+#   adapter  Linux: the GPU's render node, e.g. "/dev/dri/renderD128"
+#            Windows: the GPU's name as in Task Manager, e.g. "NVIDIA GeForce RTX 5060 Laptop GPU"
+encoder = "auto"
+#adapter = ""
+
+# Linux, VA-API encoder preset: speed (default) | balanced | quality | auto.
+# "speed" is the encoder's fastest level: on an Intel Arc iGPU it encodes a
+# 5760x1200 wall at ~245 fps vs ~165 at the driver default, i.e. ~4 ms
+# instead of ~6 ms per frame, which 144 Hz (6.9 ms per frame) needs.
+#vaapi_quality = "speed"
+
+# Forward error correction: the share of extra packets that let the headset
+# rebuild lost ones. Sunshine's default is 20 (%). Over Wi-Fi, short bursts of
+# loss stall the picture until a fresh keyframe arrives; 40 rides out bigger
+# bursts for ~20% more bandwidth.
+#fec_percent = 40
+
+# Physical screens in the wall. They keep their current arrangement (as one
+# block) and the virtual monitors are added around it.
+#   "all"          every physical screen (default)
+#   "primary"      just the primary screen
+#   "DP-1 DP-2"    these screens: KWin output names (`kscreen-doctor -o`), or
+#                  on Windows display names as `framewall status` shows them
+#                  (e.g. "\\.\DISPLAY1")
+#   "none"         virtual monitors only
+# Screens left out keep working where they are; the wall is placed to their
+# right. On Linux, screens in the wall must use 100% scaling.
+physical = "all"
+
+# Wall presets: "COUNT WIDTHxHEIGHT REFRESH"
+#   COUNT    number of virtual monitors, split left and right of the physical
+#            screens (side by side; framewall-vr shows each as its own panel)
+#   REFRESH  virtual monitor refresh rate AND stream fps. Match your headset's
+#            refresh rate (e.g. 90, 108, 120, 144): framewall-vr picks the
+#            preset matching it, and a stream faster than the headset wastes
+#            GPU time.
+presets = [
+    "2 1920x1080 144",
+    "2 1920x1080 120",
+    "2 1920x1080 108",
+    "2 1920x1080 90",
+]
+
+# Where Sunshine keeps its state (pairing), log and generated config.
+#sunshine_dir = "~/.config/framewall/sunshine"
+
+# Extra sunshine.conf lines, e.g. a smaller FEC share on a clean link:
+#extra_sunshine_config = "fec_percentage = 10"
