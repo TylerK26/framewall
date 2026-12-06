@@ -1,0 +1,77 @@
+framewall for Windows (host)
+============================
+
+framewall streams your screens plus extra virtual monitors to framewall-vr on
+a VR headset as ONE stream: a wall of monitors around you.
+Source, the headset app and the full README: https://github.com/TylerK26/framewall
+
+Needs: Windows 10 21H2 or Windows 11, 64-bit, a GPU with a hardware video
+encoder (NVIDIA, AMD or Intel), and the headset on the same network.
+
+
+Install
+-------
+1. Extract this zip anywhere (Downloads is fine).
+2. Right-click install.ps1 > "Run with PowerShell", or in a terminal:
+
+       powershell -ExecutionPolicy Bypass -File .\install.ps1
+
+   It asks once for administrator rights, to:
+     - install the SudoVDA virtual display driver (makes the virtual monitors).
+       IMPORTANT: SudoVDA is signed with its own certificate, not by Microsoft.
+       To install it, its certificate (CN=sudovda@su.mk) is added to this PC's
+       "Trusted Root" and "Trusted Publishers" stores, as Apollo's installer
+       does. Anything else signed with that certificate would then be trusted
+       too. The installer asks before doing this; say no and nothing is
+       installed.
+     - optionally install ViGEmBus (the headset's controllers act as an Xbox
+       controller),
+     - open framewall's ports in Windows Firewall, for private and domain
+       networks only. Set your Wi-Fi/Ethernet network to "Private".
+   Then, as you, it copies framewall to %LOCALAPPDATA%\Programs\framewall,
+   adds `framewall` to your PATH, adds "Framewall panels" to the Start menu,
+   and starts framewall (and at every login).
+3. On the headset, framewall-vr finds the PC; pair it, then enter the PIN at
+   https://localhost:48390 on this PC (the browser warns about the
+   certificate: it's Sunshine's own, made on this PC).
+
+
+Settings
+--------
+%APPDATA%\framewall\config.toml: the wall presets (how many virtual monitors,
+their size and refresh rate), which physical screens to include, the encoder.
+After editing, run in a new terminal:
+
+    framewall install
+
+Other commands: framewall status | apps | uninstall.
+Logs: %APPDATA%\framewall\sunshine\ (framewall.log, sunshine.log).
+
+"Framewall panels" (Start menu) resizes and places the panels in the headset
+live.
+
+
+Limitations (this version)
+--------------------------
+- SDR only.
+- The wall is captured on one GPU (the one driving your primary screen, or
+  `adapter` in config.toml). Screens attached to a different GPU, and rotated
+  screens, show as black areas.
+- Display scaling is fine; positions are in pixels.
+- Gamepads need ViGEmBus; mouse and keyboard work without it.
+
+
+Update / uninstall
+------------------
+Update: extract the new zip and run its install.ps1 (settings and pairing are
+kept).
+
+Uninstall:
+
+    powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\framewall\uninstall.ps1"
+
+Add -RemoveDriver to also remove SudoVDA and its certificate (skip it if
+Apollo uses SudoVDA too), and -Purge to delete settings and pairing.
+
+Licenses: LICENSE (framewall, GPL-3.0-or-later) and licenses\NOTICE.txt for
+the bundled programs.

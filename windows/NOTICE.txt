@@ -1,0 +1,16 @@
+framewall for Windows bundles these programs, each under its own license:
+
+  framewall           GPL-3.0-or-later        ../LICENSE
+                      https://github.com/TylerK26/framewall
+  Sunshine (patched)  GPL-3.0                 https://github.com/LizardByte/Sunshine
+                      framewall's patches: sunshine/0*.patch in framewall's source.
+  Python 3.14         PSF License             Python-LICENSE.txt, https://www.python.org
+  PySide6 / Qt 6      LGPL-3.0 or GPL         pyside6_essentials/, shiboken6/ (METADATA),
+                                              https://www.qt.io/qt-for-python
+                      (unmodified wheels from PyPI, trimmed to QtCore/Gui/Widgets/
+                      Network; replace python\Lib\site-packages to use your own)
+  SudoVDA             MIT and CC0             https://github.com/SudoMaker/SudoVDA
+                      (driver files as shipped in Apollo 0.4.6's installer,
+                      https://github.com/ClassicOldSong/Apollo)
+  nefconc             MIT                     https://github.com/nefarius/nefcon
+  ViGEmBus            BSD-3-Clause            https://github.com/nefarius/ViGEmBus

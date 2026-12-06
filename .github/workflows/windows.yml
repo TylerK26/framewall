@@ -1,0 +1,127 @@
+# framewall's Windows host zip: builds the patched Sunshine (sunshine/0*.patch)
+# like Sunshine's own Windows CI (MSYS2 UCRT64), then windows/package.ps1 adds
+# the host, an embedded Python, SudoVDA and ViGEmBus. The zip is uploaded as
+# the run's artifact.
+name: windows
+
+on:
+  push:
+    branches: [main, cross-platform-host]
+    tags: ['v*']
+    paths: ['host/**', 'sunshine/**', 'windows/**', '.github/workflows/windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout framewall
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup MSYS2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c  # v2.34.0
+        with:
+          msystem: ucrt64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-cppwinrt
+            mingw-w64-ucrt-x86_64-curl-winssl
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-nlohmann-json
+            mingw-w64-ucrt-x86_64-onevpl
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-qt6-static
+            mingw-w64-ucrt-x86_64-MinHook
+
+      - name: Setup NodeJS
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: 'lts/*'
+
+      - name: Setup Python
+        id: setup-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+
+      - name: Fetch Sunshine and apply framewall's patches
+        run: |
+          set -euo pipefail
+          commit=$(sed -n 's/^SUNSHINE_COMMIT=//p' sunshine/build.sh)
+          repo=$(sed -n 's/^SUNSHINE_REPO=//p' sunshine/build.sh)
+          git init -q sunshine-src
+          cd sunshine-src
+          git remote add origin "$repo"
+          git fetch -q --depth 1 origin "$commit"
+          git checkout -q FETCH_HEAD
+          git submodule update --init --recursive --depth 1
+          git -c user.name=framewall -c user.email=framewall@localhost am --3way ../sunshine/0*.patch
+          echo "SUNSHINE_COMMIT=$commit" >> "$GITHUB_ENV"
+
+      - name: Sync Sunshine's Python tools
+        working-directory: sunshine-src
+        env:
+          MSYS2_PATH_TYPE: inherit
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: uv sync --locked --no-python-downloads --no-install-project
+
+      - name: Build Sunshine
+        working-directory: sunshine-src
+        env:
+          MSYS2_PATH_TYPE: inherit
+        run: |
+          set -euo pipefail
+          export BRANCH=framewall COMMIT="$(git rev-parse HEAD)" BUILD_VERSION="framewall-${SUNSHINE_COMMIT:0:7}"
+          cmake -B build -G Ninja -S . \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_DOCS=OFF -DBUILD_TESTS=OFF -DBUILD_WERROR=OFF \
+            -DSUNSHINE_ASSETS_DIR=assets \
+            -DSUNSHINE_PUBLISHER_NAME=framewall \
+            -DSUNSHINE_PUBLISHER_WEBSITE=https://github.com/TylerK26/framewall \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL=https://github.com/TylerK26/framewall/issues
+          ninja -C build
+          cd build && cpack -G ZIP
+
+      - name: Package framewall
+        shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHA: ${{ github.sha }}
+          PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          $version = if ($env:REF_TYPE -eq 'tag') { $env:REF_NAME -replace '^v', '' } else { 'dev-' + $env:SHA.Substring(0, 7) }
+          ./windows/package.ps1 -SunshineZip sunshine-src/build/cpack_artifacts/Sunshine.zip `
+            -Version $version -OutDir dist -Python $env:PYTHON
+          "VERSION=$version" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: framewall-windows-${{ env.VERSION }}
+          path: |
+            dist/framewall-windows-*.zip
+            dist/framewall-windows-*.zip.sha256
+          if-no-files-found: error

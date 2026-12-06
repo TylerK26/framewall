@@ -2,11 +2,13 @@
 
 **DISCLAIMER: This whole repository is vibecoded, I have not reviewed everything that claude wrote, proceed with caution and I am not responsible for any damages caused to your computer or your headset.**
 
-Stream your Linux desktop to a VR headset as a **monitor wall**: your real
+Stream your PC's desktop to a VR headset as a **monitor wall**: your real
 screens plus any number of **virtual monitors**, captured together as **one**
 stream and shown as separate curved panels side by side around you.
 
-Built for the **Steam Frame**, with a KDE Plasma laptop or desktop as the host.
+Built for the **Steam Frame**, with a **KDE Plasma** (Linux) or **Windows 10/11**
+PC as the host. Windows support is new and still being tested; GNOME,
+Sway/wlroots and Hyprland are next (see [Roadmap](#roadmap)).
 
 - **One stream for the whole wall.** No juggling a stream per monitor.
 - **Virtual monitors on demand.** They exist only while you're connected and
@@ -23,7 +25,8 @@ Built for the **Steam Frame**, with a KDE Plasma laptop or desktop as the host.
 
 ## How it works
 
-- **Host** (`host/framewall`): creates KWin virtual monitors with
+- **Host** (`host/framewall`, Python, one program with a backend per desktop):
+  on KDE it creates KWin virtual monitors with
   `krfb-virtualmonitor`, lays them out left and right of your physical screens
   (which keep their arrangement, and get it back afterwards), and runs a
   dedicated Sunshine instance. Sunshine needs a small patch
@@ -33,6 +36,11 @@ Built for the **Steam Frame**, with a KDE Plasma laptop or desktop as the host.
   wall's exact rectangle, which framewall writes to a file named by
   `SUNSHINE_KWIN_WORKSPACE_REGION_FILE`. Without that file it falls back to the
   bounding box of all screens.
+  On Windows the virtual monitors come from the
+  [SudoVDA](https://github.com/SudoMaker/SudoVDA) driver, and
+  `sunshine/0004-*.patch` adds the same `output_name = workspace` to Sunshine's
+  Desktop Duplication capture (the region file is
+  `SUNSHINE_WORKSPACE_REGION_FILE`).
 - **Headset** (`vr/`, `framewall-vr`): shows every monitor of the wall as its
   own panel, side by side on a curve around you. It's a native OpenXR app
   (Vulkan) for the Steam Frame built on Moonlight's streaming library
@@ -45,20 +53,25 @@ Built for the **Steam Frame**, with a KDE Plasma laptop or desktop as the host.
   sliders for the panels' sizes and placement, applied live in the headset.
 - **Foveated streaming** (optional, `FOVEATED=1` on the headset): the host
   sends a smaller stream than the wall, warped so the spot you look at keeps
-  full resolution and the rest is squeezed (`sunshine/0003-*.patch`). The
+  full resolution and the rest is squeezed (`sunshine/0003-*.patch`; on
+  Windows `0005-*.patch`, in Sunshine's D3D11 converter). The
   headset sends where you look (the Frame's eye tracking, else your head
   direction) to Sunshine's port + 6 (UDP) and undoes each frame's warp as it
   draws the wall, reading the fovea position from a strip under the picture.
 
 ## Requirements
 
-**Host**
-- Linux with **KDE Plasma 6 on Wayland** (tested on 6.8, CachyOS)
+**Host (Linux)**
+- **KDE Plasma 6 on Wayland** (tested on 6.8, CachyOS). X11 sessions aren't
+  supported and won't be.
+- Python 3.11 or newer
 - `krfb` (for `krfb-virtualmonitor`) and `kscreen` (`kscreen-doctor`)
 - A hardware encoder Sunshine supports (tested: Intel Arc iGPU via VAAPI)
 - The patched Sunshine, built with `sunshine/build.sh` (installs to
   `~/.local/opt/sunshine-wall`; your regular Sunshine package stays as is)
 - The physical screens you include must use **100% scaling**
+
+**Host (Windows)**: see [Windows host](#windows-host).
 
 **Headset**
 - Steam Frame (SteamOS)
@@ -68,6 +81,9 @@ Built for the **Steam Frame**, with a KDE Plasma laptop or desktop as the host.
 A fast link matters: the Steam Frame's 6 GHz wireless adapter works well.
 
 ## Setup
+
+These steps are for a Linux (KDE) host. For Windows, see
+[Windows host](#windows-host), then continue at step 3.
 
 ### 1. Host: build the patched Sunshine
 
@@ -102,12 +118,16 @@ cd framewall
 ### 2. Host: configure and start
 
 ```sh
-mkdir -p ~/.local/bin ~/.config/framewall
-install -m 755 host/framewall ~/.local/bin/framewall
-cp host/config.example ~/.config/framewall/config
-$EDITOR ~/.config/framewall/config   # presets, encoder, GPU, port
+host/install.sh                               # framewall + framewall-panels into ~/.local
+$EDITOR ~/.config/framewall/config.toml       # presets, encoder, GPU, port
 framewall install
 ```
+
+`host/install.sh` writes `~/.config/framewall/config.toml` from
+`host/config.example.toml` if you have no config yet. **Upgrading from the
+old shell version:** your `~/.config/framewall/config` keeps working;
+`framewall install` converts it to `config.toml` (the old file is kept as
+`config.bash-old`).
 
 `framewall install` prints the wall presets, the web UI address, and the
 ports to open in your firewall. Open only those; for example, with ufw and
@@ -162,7 +182,7 @@ It picks the host's preset matching the headset's refresh rate.
 - **Refresh rate:** SteamVR starts a new app at 72 Hz. In SteamVR's video
   settings, set framewall-vr's refresh rate to what you want (144 Hz works
   smoothly on the Steam Frame), and make sure the host has a preset at that
-  rate (`config.example` has 90, 108, 120 and 144). The per-app render
+  rate (`host/config.example.toml` has 90, 108, 120 and 144). The per-app render
   resolution doesn't matter: the panels are shown at the headset's own
   resolution regardless.
 - **Controllers:**
@@ -228,12 +248,9 @@ headset from a clean checkout; it writes the tarball and its checksum to
 
 ### 5. Host: the panel editor (optional)
 
-`framewall-panels` needs PySide6 or PyQt6, Qt 6.4 or newer with TLS (e.g. `python-pyqt6` on Arch):
-
-```sh
-install -m 755 host/framewall-panels ~/.local/bin/framewall-panels
-install -Dm 644 host/framewall-panels.desktop ~/.local/share/applications/framewall-panels.desktop
-```
+`framewall-panels` needs PySide6 or PyQt6, Qt 6.4 or newer with TLS (e.g.
+`python-pyqt6` on Arch; the Windows zip includes it). `host/install.sh`
+installs it.
 
 It shows up as **Framewall panels** in the app menu, and it can be opened
 before or after the stream starts. framewall-vr connects to it at the
@@ -242,26 +259,67 @@ ports above). The link is TLS using Moonlight's pairing: the editor accepts
 only headsets paired with this PC's Sunshine, and the headset only talks to
 the PC it paired with, so nobody else on the network can move the panels.
 
+## Windows host
+
+Windows 10 21H2+ or 11 (64-bit) with a GPU that has a hardware encoder
+(NVIDIA, AMD or Intel). Nothing to build: download
+`framewall-windows-<version>.zip` (built by GitHub Actions,
+`.github/workflows/windows.yml`), extract it, and run `install.ps1`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+The zip holds the patched Sunshine, an embedded Python with PySide6, the
+SudoVDA driver and ViGEmBus. `install.ps1` asks for administrator rights
+once, to install the drivers and add firewall rules for framewall's ports
+(private and domain networks only: set your network to Private). Everything
+else installs for your user only, in `%LOCALAPPDATA%\Programs\framewall`.
+framewall then starts at every login (no Windows service). The config is
+`%APPDATA%\framewall\config.toml`. After editing it, run `framewall install`
+again. Pair as in step 3; the PIN goes in at `https://localhost:48390`.
+
+> **Security note: SudoVDA's certificate.** SudoVDA, the virtual display
+> driver, is signed with its author's own certificate (`CN=sudovda@su.mk`),
+> not by Microsoft. Windows only installs it once that certificate is in the
+> machine's **Trusted Root** and **Trusted Publishers** stores (Apollo's
+> installer does the same). Anything else signed with that certificate would
+> then be trusted as well. `install.ps1` asks before adding it.
+> `uninstall.ps1 -RemoveDriver` removes the driver and the certificate.
+
+Windows limitations, for now:
+- SDR only.
+- The wall is captured on one GPU: the one driving the primary screen (or
+  `adapter` in the config). The virtual monitors are rendered there.
+  Physical screens on another GPU, and rotated screens, show as black areas.
+- Gamepads (the controllers as an Xbox controller) need ViGEmBus, which the
+  installer offers. Mouse and keyboard work without it.
+- Display scaling is fine on Windows (positions are in pixels).
+- Not yet tested on real hardware.
+
+To build the zip yourself, run the workflow, or follow its steps:
+it builds Sunshine with MSYS2 UCRT64 and runs `windows/package.ps1`.
+
 ## Configuration
 
-Host (`~/.config/framewall/config`, see `host/config.example`):
+Host (`config.toml`, see `host/config.example.toml` for every setting):
 
 | Setting | Meaning |
 |---|---|
-| `PRESETS` | One line per wall: `"COUNT WIDTHxHEIGHT REFRESH"`, e.g. `"2 1920x1080 144"` |
-| `PHYSICAL` | Physical screens in the wall: `all` (default), `primary`, a list of output names, or `none`. Screens left out keep working where they are. |
-| `ENCODER` / `ADAPTER` | `auto` (default): the GPU KWin draws on, picked each time the service starts (VA-API on Intel/AMD, NVENC on NVIDIA if Sunshine was built with CUDA, else Vulkan), so hybrid laptops work in any MUX mode. Or set an encoder (`vaapi`, `nvenc`, `vulkan`, `software`) and render node |
-| `VAAPI_QUALITY` | VA-API encoder preset: `speed` (default; the fastest, which 144 Hz walls need), `balanced`, `quality`, `auto` |
-| `FEC_PERCENT` | Error correction share of the stream (Sunshine's default is 20); more rides out bigger bursts of Wi-Fi loss |
-| `PORT` | Sunshine base port (separate from a normal Sunshine on 47989) |
-| `NAME` | Host name shown in Moonlight |
+| `presets` | One line per wall: `"COUNT WIDTHxHEIGHT REFRESH"`, e.g. `"2 1920x1080 144"` |
+| `physical` | Physical screens in the wall: `"all"` (default), `"primary"`, a list of output names, or `"none"`. Screens left out keep working where they are. |
+| `encoder` / `adapter` | `"auto"` (default). On Linux: the GPU KWin draws on, picked each time the service starts (VA-API on Intel/AMD, NVENC on NVIDIA if Sunshine was built with CUDA, else Vulkan), so hybrid laptops work in any MUX mode. On Windows: the GPU of the primary screen. Or set an encoder (Linux: `vaapi`, `nvenc`, `vulkan`, `software`; Windows: `nvenc`, `amdvce`, `quicksync`, `software`) and a GPU |
+| `vaapi_quality` | VA-API encoder preset: `speed` (default; the fastest, which 144 Hz walls need), `balanced`, `quality`, `auto` |
+| `fec_percent` | Error correction share of the stream (Sunshine's default is 20); more rides out bigger bursts of Wi-Fi loss |
+| `port` | Sunshine base port (separate from a normal Sunshine on 47989) |
+| `name` | Host name shown in Moonlight |
 
 The wall is side by side: the physical screens in the middle (moving as one
 block, keeping their arrangement), the virtual monitors split left and right.
 
 **Multiple monitors.** All physical screens are included by default, in the
 arrangement you have; your arrangement is restored when the stream ends. Set
-`PHYSICAL` to include only some of them: the others keep working where they
+`physical` to include only some of them: the others keep working where they
 are, and the wall is placed to their right. Multi-monitor layouts are tested
 with simulated screens only.
 
@@ -277,7 +335,7 @@ at full resolution where you look; the rest of the wall is squeezed into what
 is left (by 1.9x with the defaults, about what the headset's display shows
 anyway at normal panel sizes). The menu shows whether the host is foveating
 and whether it follows your eyes or your head. Needs the host's Sunshine built
-with patch 0003; an older host still works, just less sharp (the whole wall
+with patch 0003 (Linux) or 0005 (Windows); an older host still works, just less sharp (the whole wall
 scaled into the smaller stream).
 
 ## Tips
@@ -294,7 +352,7 @@ scaled into the smaller stream).
   adapter currently drops out briefly from time to time, which is the likely
   cause; it isn't framewall's encoder or decoder. A higher `FEC_PERCENT` or a
   lower `BITRATE_KBPS` may soften it.
-- **Hybrid laptops:** `ENCODER=auto` follows the MUX mode: in integrated and
+- **Hybrid laptops (Linux):** `encoder = "auto"` follows the MUX mode: in integrated and
   hybrid mode KWin draws on the integrated GPU and framewall encodes there
   (VA-API), keeping the discrete GPU free for games and asleep when idle; in
   discrete mode it encodes on the NVIDIA GPU (NVENC). Switching modes needs a
@@ -302,9 +360,10 @@ scaled into the smaller stream).
 
 ## Known limitations
 
-- KDE Plasma (KWin) only: the capture and the virtual monitors use KWin
-  protocols.
-- Screens must use 100% scaling.
+- Linux: KDE Plasma (KWin) only for now: the capture and the virtual monitors
+  use KWin protocols. See the roadmap.
+- Linux: screens must use 100% scaling.
+- Windows: see [Windows host](#windows-host).
 - `krfb-virtualmonitor` also opens a VNC server per virtual monitor (ports
   5911, 5912, …). framewall runs it in an empty network namespace, so those
   servers can't be reached at all, not even from the PC. That needs
@@ -314,7 +373,15 @@ scaled into the smaller stream).
 - Don't add or remove other monitors while a wall is streaming: KWin reshuffles
   the layout and the mouse mapping goes wrong until you reconnect.
 
+## Roadmap
+
+- Windows: test on real hardware; later a one-file installer (`.exe`)
+  instead of the zip.
+- More Linux desktops, each a host backend (`host/framewall_host/backends/`):
+  GNOME (Mutter), Sway and other wlroots compositors, Hyprland. Wayland only:
+  no X11.
+
 ## License
 
-GPL-3.0-or-later. The Sunshine patch is a derivative of
+GPL-3.0-or-later. The Sunshine patches are derivatives of
 [Sunshine](https://github.com/LizardByte/Sunshine) (GPL-3.0).
