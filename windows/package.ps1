@@ -50,7 +50,11 @@ function Invoke-Checked([string]$exe, [string[]]$arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$exe $($arguments -join ' ') failed ($LASTEXITCODE)" }
 }
 
-New-Item -ItemType Directory -Force -Path $Cache | Out-Null
+New-Item -ItemType Directory -Force -Path $Cache, $OutDir | Out-Null
+# Absolute: the zip step runs from inside $OutDir.
+$OutDir = (Resolve-Path $OutDir).Path
+$Cache = (Resolve-Path $Cache).Path
+$SunshineZip = (Resolve-Path $SunshineZip).Path
 $name = "framewall-windows-$Version"
 $stage = Join-Path $OutDir $name
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
