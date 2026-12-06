@@ -36,6 +36,9 @@ jobs:
         with:
           msystem: ucrt64
           update: true
+          # Sunshine's CI list, doxygen/graphviz/nsis included although no docs
+          # or installer are built: graphviz brings libraries the static Qt
+          # links (harfbuzz, libtiff, ...), listed here too.
           install: >-
             git
             mingw-w64-ucrt-x86_64-boost
@@ -50,8 +53,12 @@ jobs:
             mingw-w64-ucrt-x86_64-opus
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-qt6-static
-            mingw-w64-ucrt-x86_64-libtiff
             mingw-w64-ucrt-x86_64-MinHook
+            mingw-w64-ucrt-x86_64-doxygen
+            mingw-w64-ucrt-x86_64-graphviz
+            mingw-w64-ucrt-x86_64-nsis
+            mingw-w64-ucrt-x86_64-harfbuzz
+            mingw-w64-ucrt-x86_64-libtiff
 
       - name: Setup NodeJS
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
