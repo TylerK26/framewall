@@ -50,12 +50,18 @@ jobs:
             mingw-w64-ucrt-x86_64-opus
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-qt6-static
+            mingw-w64-ucrt-x86_64-libtiff
             mingw-w64-ucrt-x86_64-MinHook
 
       - name: Setup NodeJS
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: 'lts/*'
+
+      - name: NodeJS path
+        shell: pwsh
+        run: |
+          "NODEJS_PATH=$(Split-Path -Parent (Get-Command node).Source)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Setup Python
         id: setup-python
@@ -65,6 +71,8 @@ jobs:
 
       - name: Setup uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: false   # uv.lock is Sunshine's, fetched later
 
       - name: Fetch Sunshine and apply framewall's patches
         run: |
@@ -87,22 +95,40 @@ jobs:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: uv sync --locked --no-python-downloads --no-install-project
 
+      # Like Sunshine's CI: MSYS2's own PATH plus NodeJS only (inheriting the
+      # runner's whole PATH and setup-python's Windows-style PKG_CONFIG_PATH
+      # broke pkg-config: "libtiff-4 not found").
       - name: Build Sunshine
         working-directory: sunshine-src
-        env:
-          MSYS2_PATH_TYPE: inherit
         run: |
           set -euo pipefail
+          unset PKG_CONFIG_PATH
+          export PATH="$PATH:$(cygpath "$NODEJS_PATH")"
           export BRANCH=framewall COMMIT="$(git rev-parse HEAD)" BUILD_VERSION="framewall-${SUNSHINE_COMMIT:0:7}"
-          cmake -B build -G Ninja -S . \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_DOCS=OFF -DBUILD_TESTS=OFF -DBUILD_WERROR=OFF \
-            -DSUNSHINE_ASSETS_DIR=assets \
-            -DSUNSHINE_PUBLISHER_NAME=framewall \
-            -DSUNSHINE_PUBLISHER_WEBSITE=https://github.com/TylerK26/framewall \
-            -DSUNSHINE_PUBLISHER_ISSUE_URL=https://github.com/TylerK26/framewall/issues
-          ninja -C build
-          cd build && cpack -G ZIP
+          {
+            echo "libtiff-4: $(pkg-config --modversion libtiff-4 2>&1)"
+            cmake -B build -G Ninja -S . \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_DOCS=OFF -DBUILD_TESTS=OFF -DBUILD_WERROR=OFF \
+              -DSUNSHINE_ASSETS_DIR=assets \
+              -DSUNSHINE_PUBLISHER_NAME=framewall \
+              -DSUNSHINE_PUBLISHER_WEBSITE=https://github.com/TylerK26/framewall \
+              -DSUNSHINE_PUBLISHER_ISSUE_URL=https://github.com/TylerK26/framewall/issues
+            ninja -C build
+            (cd build && cpack -G ZIP)
+          } 2>&1 | tee ../build.log
+
+      # Run logs need a GitHub login; annotations don't: put the end of a
+      # failed build there so it can be read from the API too.
+      - name: Report build errors
+        if: failure()
+        shell: bash
+        run: |
+          [ -f build.log ] || exit 0
+          msg=$(grep -E -i -B2 -A8 'error|not found' build.log | tail -c 3500 || true)
+          [ -n "$msg" ] || msg=$(tail -c 3500 build.log)
+          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
+          echo "::error title=build.log::$msg"
 
       - name: Package framewall
         shell: pwsh
@@ -113,8 +139,14 @@ jobs:
           PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: |
           $version = if ($env:REF_TYPE -eq 'tag') { $env:REF_NAME -replace '^v', '' } else { 'dev-' + $env:SHA.Substring(0, 7) }
-          ./windows/package.ps1 -SunshineZip sunshine-src/build/cpack_artifacts/Sunshine.zip `
-            -Version $version -OutDir dist -Python $env:PYTHON
+          try {
+            ./windows/package.ps1 -SunshineZip sunshine-src/build/cpack_artifacts/Sunshine.zip `
+              -Version $version -OutDir dist -Python $env:PYTHON
+          } catch {
+            $msg = "$_ at $($_.InvocationInfo.PositionMessage)" -replace '%', '%25' -replace "`r", '%0D' -replace "`n", '%0A'
+            Write-Output "::error title=package.ps1::$msg"
+            throw
+          }
           "VERSION=$version" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Upload
