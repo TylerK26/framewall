@@ -27,13 +27,32 @@ Install
      - optionally install ViGEmBus (the headset's controllers act as an Xbox
        controller),
      - open framewall's ports in Windows Firewall, for private and domain
-       networks only. Set your Wi-Fi/Ethernet network to "Private".
+       networks only (see "Network: set it to Private" below).
    Then, as you, it copies framewall to %LOCALAPPDATA%\Programs\framewall,
    adds `framewall` to your PATH, adds "Framewall panels" to the Start menu,
    and starts framewall (and at every login).
 3. On the headset, framewall-vr finds the PC; pair it, then enter the PIN at
    https://localhost:48390 on this PC (the browser warns about the
    certificate: it's Sunshine's own, made on this PC).
+
+
+Network: set it to Private
+--------------------------
+framewall only accepts the headset on networks Windows calls "Private".
+Set the network the headset connects through to Private: your Wi-Fi or
+Ethernet, and the Steam Frame wireless adapter's network if you use it
+(it may show up as its own network).
+
+  Settings > Network & internet > Wi-Fi (or Ethernet) > the network's
+  properties > Network profile type: Private network
+
+Or in an administrator PowerShell, list them and change one:
+
+    Get-NetConnectionProfile
+    Set-NetConnectionProfile -InterfaceAlias "Wi-Fi" -NetworkCategory Private
+
+install.ps1 lists any connected network that is still Public.
+Symptom when it's wrong: the headset can't find or connect to the PC.
 
 
 Settings

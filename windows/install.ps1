@@ -93,6 +93,15 @@ $lnk.Save()
 # 3. Start it (and at every login).
 & (Join-Path $InstallDir 'framewall.cmd') install
 if ($LASTEXITCODE -ne 0) { throw "framewall install failed" }
+# The firewall rules cover private and domain networks only.
+$public = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.NetworkCategory -eq 'Public' })
+if ($public) {
+    Write-Host ''
+    Write-Host 'framewall: these networks are Public, so the headset cannot connect through them:' -ForegroundColor Yellow
+    foreach ($n in $public) { Write-Host "    $($n.InterfaceAlias) ($($n.Name))" -ForegroundColor Yellow }
+    Write-Host '  If the headset uses one (Wi-Fi, Ethernet or the Steam Frame adapter), set it to Private:' -ForegroundColor Yellow
+    Write-Host '  Settings > Network & internet > the network > Network profile type > Private network' -ForegroundColor Yellow
+}
 Write-Host ''
 Write-Host 'Done. Pair from Moonlight on the headset, then enter the PIN in the web UI shown above.'
 if ($ownWindow) { Read-Host 'Press Enter to close' | Out-Null }

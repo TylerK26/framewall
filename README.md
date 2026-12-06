@@ -273,7 +273,13 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 The zip holds the patched Sunshine, an embedded Python with PySide6, the
 SudoVDA driver and ViGEmBus. `install.ps1` asks for administrator rights
 once, to install the drivers and add firewall rules for framewall's ports
-(private and domain networks only: set your network to Private). Everything
+(private and domain networks only). **Set the network the headset connects
+through to Private**: your Wi-Fi or Ethernet, and the Steam Frame wireless
+adapter's network if you use it (Settings > Network & internet > the network's
+properties > Network profile type, or `Set-NetConnectionProfile -InterfaceAlias
+"Wi-Fi" -NetworkCategory Private` as administrator). On a Public network the
+headset can't reach the PC; `install.ps1` lists networks that are still
+Public. Everything
 else installs for your user only, in `%LOCALAPPDATA%\Programs\framewall`.
 framewall then starts at every login (no Windows service). The config is
 `%APPDATA%\framewall\config.toml`. After editing it, run `framewall install`
