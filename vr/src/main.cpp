@@ -152,8 +152,9 @@ const NvApp *pick_app(const std::vector<NvApp> &apps, const std::string &want, f
     if (!want.empty()) {
         for (auto &a : apps) if (a.title == want) return &a;
         for (auto &a : apps) if (a.title.find(want) != std::string::npos) return &a;
-        err = "the host has no app matching \"" + want + "\" (see --list)";
-        return nullptr;
+        // The preset may be gone from the host's config: use the default
+        // wall rather than not connecting at all.
+        fwlog("the host has no app matching \"%s\" (see --list); using the wall at the headset's refresh rate", want.c_str());
     }
     const NvApp *best = nullptr;
     double best_score = 1e9;
