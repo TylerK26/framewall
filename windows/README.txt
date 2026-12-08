@@ -31,9 +31,13 @@ Install
    Then, as you, it copies framewall to %LOCALAPPDATA%\Programs\framewall,
    adds `framewall` to your PATH, adds "Framewall panels" to the Start menu,
    and starts framewall (and at every login).
-3. On the headset, framewall-vr finds the PC; pair it, then enter the PIN at
-   https://localhost:48390 on this PC (the browser warns about the
-   certificate: it's Sunshine's own, made on this PC).
+3. On the headset, pair with this PC in Moonlight (add it by IP, port 48389,
+   e.g. 192.168.1.20:48389), then enter the PIN at https://localhost:48390
+   on this PC (the browser warns about the certificate: it's Sunshine's own,
+   made on this PC). framewall-vr uses Moonlight's pairing. If the headset
+   knows more than one framewall PC, it uses the first one it reaches: set
+   HOST="<this PC's name> wall" in ~/.config/framewall-vr.conf on the headset
+   to pick this one.
 
 
 Network: set it to Private
@@ -78,6 +82,16 @@ Limitations (this version)
   screens, show as black areas.
 - Display scaling is fine; positions are in pixels.
 - Gamepads need ViGEmBus; mouse and keyboard work without it.
+- While a wall is up, Windows' display mode is Extend (Win+P): if Windows
+  mirrors a new virtual monitor onto your screen, framewall switches to
+  Extend, because a mirrored monitor can't be captured. This also extends
+  screens you had on Duplicate.
+
+
+Troubleshooting
+---------------
+- "virtual monitor 1 never appeared" in %APPDATA%\framewall\sunshine\framewall.log:
+  press Win+P, pick Extend, and start the stream again.
 
 
 Update / uninstall

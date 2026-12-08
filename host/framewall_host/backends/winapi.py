@@ -191,6 +191,19 @@ user32.QueryDisplayConfig.argtypes = [c_uint32, POINTER(c_uint32), POINTER(DISPL
 user32.QueryDisplayConfig.restype = ctypes.c_long
 user32.DisplayConfigGetDeviceInfo.argtypes = [POINTER(DISPLAYCONFIG_DEVICE_INFO_HEADER)]
 user32.DisplayConfigGetDeviceInfo.restype = ctypes.c_long
+user32.SetDisplayConfig.argtypes = [c_uint32, c_void_p, c_uint32, c_void_p, c_uint32]
+user32.SetDisplayConfig.restype = ctypes.c_long
+SDC_TOPOLOGY_EXTEND = 0x00000004
+SDC_APPLY = 0x00000080
+
+
+def extend_desktop() -> None:
+    """Switch the display topology to Extend. Windows sometimes mirrors a new
+    (virtual) monitor onto an existing screen; mirrored, it has no desktop of
+    its own (no \\\\.\\DISPLAYn) and Desktop Duplication can't capture it."""
+    r = user32.SetDisplayConfig(0, None, 0, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND)
+    if r:   # SetDisplayConfig returns the error code itself
+        raise _err("SetDisplayConfig(extend)", r)
 
 
 @dataclass

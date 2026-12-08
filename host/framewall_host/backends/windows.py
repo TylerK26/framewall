@@ -7,6 +7,11 @@ made them stops talking to it, so `framewall serve` keeps them: it holds the
 driver, runs Sunshine, and does `up`/`down`'s monitor requests over a named
 pipe. If it dies, the virtual monitors go with it.
 
+When Windows mirrors a new virtual monitor onto an existing screen instead of
+extending the desktop onto it (seen on a single-screen laptop), `up` switches
+the display topology to Extend: a mirrored monitor has no desktop of its own
+to capture.
+
 `serve` starts at login from the HKCU Run key (no admin rights needed).
 """
 from __future__ import annotations
@@ -78,19 +83,23 @@ class WindowsBackend(Backend):
 
     def capture_adapter(self) -> winapi.Adapter | None:
         ads = winapi.adapters()
-        if self.cfg.adapter:
-            for a in ads:
-                if a.description == self.cfg.adapter:
-                    return a
-            raise HostError(f"no GPU named '{self.cfg.adapter}' (GPUs: {', '.join(a.description for a in ads)})")
+        paths = winapi.active_paths()
         primary = next((d for d in winapi.displays() if d.primary), None)
-        if primary:
-            for p in winapi.active_paths():
-                if p.gdi_name == primary.name:
-                    for a in ads:
-                        if a.luid == p.source_adapter:
-                            return a
-        return max(ads, key=lambda a: a.vram, default=None)
+        primary_luid = next((p.source_adapter for p in paths if primary and p.gdi_name == primary.name), None)
+        driving = {p.source_adapter for p in paths}
+
+        # SudoVDA's own adapter is listed under the render GPU's name, with its
+        # vendor and VRAM: prefer the GPU driving the primary screen, then one
+        # driving any screen, then the most VRAM (max keeps the first on ties).
+        def rank(a: winapi.Adapter):
+            return (a.luid == primary_luid, a.luid in driving, a.vram)
+
+        if self.cfg.adapter:
+            named = [a for a in ads if a.description == self.cfg.adapter]
+            if not named:
+                raise HostError(f"no GPU named '{self.cfg.adapter}' (GPUs: {', '.join(a.description for a in ads)})")
+            return max(named, key=rank)
+        return max(ads, key=rank, default=None)
 
     def pick_encoder(self) -> EncoderChoice:
         ad = self.capture_adapter()
@@ -379,14 +388,26 @@ class Supervisor:
             adapter, target = self.vda.add(guid, width, height, hz, f"framewall {i}", f"FW{i:02d}")
             self.guids.append(guid)
             name = None
-            for _ in range(50):   # until Windows shows it as a display
+            extended = False
+            for k in range(50):   # until Windows shows it as a display
                 name = winapi.gdi_name_of_target(adapter, target)
                 if name:
                     break
+                if k == 10 and not extended:
+                    # After ~1 s: Windows mirrored it onto an existing screen
+                    # (its path then shows under the render GPU, sharing that
+                    # screen's source). Give it a desktop of its own.
+                    extended = True
+                    log.info("virtual monitor %d isn't a display of its own: switching Windows to Extend", i)
+                    try:
+                        winapi.extend_desktop()
+                    except winapi.WinError as e:
+                        log.warning("%s", e)
                 time.sleep(0.1)
             if not name:
                 self._remove_all()
-                raise HostError(f"virtual monitor {i} never appeared")
+                raise HostError(f"virtual monitor {i} never appeared (Windows didn't extend the desktop onto it; "
+                                "try Win+P > Extend, then start the stream again)")
             self.names.append(name)
             log.info("virtual monitor %d: %s %dx%d@%d", i, name, width, height, hz)
         self.be.virtual_file.write_text("\n".join(self.names) + "\n")

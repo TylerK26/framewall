@@ -377,7 +377,14 @@ Windows limitations, for now:
 - Gamepads (the controllers as an Xbox controller) need ViGEmBus, which the
   installer offers. Mouse and keyboard work without it.
 - Display scaling is fine on Windows (positions are in pixels).
-- Not yet tested on real hardware.
+- While a wall is up, Windows' display mode is Extend: when Windows mirrors
+  a new virtual monitor onto an existing screen (seen on a laptop with one
+  screen), framewall switches to Extend, since a mirrored monitor has no
+  desktop of its own to capture. Screens you had on Duplicate get extended
+  too. If `framewall.log` says "virtual monitor 1 never appeared", press
+  Win+P, pick Extend, and start the stream again.
+- Tested on one PC so far (a laptop: Intel Arc iGPU, one screen): the wall
+  comes up; streaming to the headset from Windows isn't confirmed yet.
 
 To build the zip yourself, run the workflow, or follow its steps:
 it builds Sunshine with MSYS2 UCRT64 and runs `windows/package.ps1`.
