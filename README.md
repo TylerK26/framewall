@@ -383,8 +383,8 @@ Windows limitations, for now:
   desktop of its own to capture. Screens you had on Duplicate get extended
   too. If `framewall.log` says "virtual monitor 1 never appeared", press
   Win+P, pick Extend, and start the stream again.
-- Tested on one PC so far (a laptop: Intel Arc iGPU, one screen): the wall
-  comes up; streaming to the headset from Windows isn't confirmed yet.
+- Tested on one PC so far: a laptop (Intel Arc iGPU, one screen), streaming
+  to the Steam Frame.
 
 To build the zip yourself, run the workflow, or follow its steps:
 it builds Sunshine with MSYS2 UCRT64 and runs `windows/package.ps1`.
