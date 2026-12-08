@@ -3,7 +3,7 @@
 #   ~/.local/opt/framewall-host/   framewall, framewall-panels, framewall_host/
 #   ~/.local/bin/framewall, ~/.local/bin/framewall-panels (links)
 #   the "Framewall panels" app menu entry
-# and, on desktops other than KDE Plasma (niri, Sway, Hyprland, ...), the
+# and, on desktops other than KDE Plasma, Sway and Hyprland (niri, labwc, ...), the
 # virtual monitor helper (vkms, asks for your password once; see
 # vkms-helper/install.sh).
 # Then configure (~/.config/framewall/config.toml) and run `framewall install`.
@@ -58,12 +58,18 @@ if [ ! -e "$conf/config.toml" ] && [ ! -e "$conf/config" ]; then
     echo "framewall: wrote $conf/config.toml (edit the presets, then run \`framewall install\`)"
 fi
 
-# The virtual monitor helper: every desktop but KDE (krfb-virtualmonitor).
+# The virtual monitor helper: not on KDE (krfb-virtualmonitor), Sway or
+# Hyprland (their own headless outputs).
 desk=$(printf '%s' "${XDG_CURRENT_DESKTOP:-}" | tr 'A-Z' 'a-z')
-case "$desk" in *kde*|*plasma*) need_vkms=no ;; *) need_vkms=yes ;; esac
-if [ "$need_vkms" = yes ]; then
+case "$desk" in
+    *kde*|*plasma*|*sway*|*hyprland*) need_vkms=no ;;
+    *) need_vkms=yes ;;
+esac
+case "$desk" in *kde*|*plasma*) ;; *)
     command -v wlr-randr >/dev/null ||
-        echo "framewall: also install wlr-randr (e.g. pacman -S wlr-randr): it arranges the screens"
+        echo "framewall: also install wlr-randr (e.g. pacman -S wlr-randr): it arranges the screens" ;;
+esac
+if [ "$need_vkms" = yes ]; then
     if [ -e /etc/systemd/system/framewall-vkms.socket ] &&
         cmp -s "$here/vkms-helper/framewall-vkms-helper" /usr/local/libexec/framewall-vkms-helper; then
         :   # installed and current

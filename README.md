@@ -273,18 +273,23 @@ needs `wlr-randr`, plus the patched Sunshine (patch 0006 adds
 `output_name = workspace` for wlr-screencopy: each screen in the wall is
 captured on its own and they're combined on the GPU).
 
-These compositors have no common way to make a virtual monitor, so framewall
-uses the kernel's **vkms** driver: one virtual graphics card with up to 8
-connectors, which framewall "plugs in" while you stream and "unplugs"
-afterwards. That needs root, so `host/install.sh` offers to install a small
-helper service (`framewall-vkms`) that can only plug and unplug those
-connectors. Your compositor sees them as ordinary monitors named
-`Virtual-1`, `Virtual-2`, ...; framewall sets their size, refresh rate and
-position.
+Virtual monitors:
+- **Sway and Hyprland** make them themselves (Sway's `create_output`,
+  Hyprland's headless outputs): nothing else to install.
+- **Everywhere else** (niri, labwc, Wayfire, ...) there's no common way to
+  make one, so framewall uses the kernel's **vkms** driver: one virtual
+  graphics card with up to 8 connectors, which framewall "plugs in" while you
+  stream and "unplugs" afterwards. That needs root, so `host/install.sh`
+  offers to install a small helper service (`framewall-vkms`) that can only
+  plug and unplug those connectors. Your compositor sees them as ordinary
+  monitors named `Virtual-1`, `Virtual-2`, ... (`FRAMEWALL_VIRTUAL=vkms` in
+  the service's environment uses vkms on Sway and Hyprland too.)
+
+framewall sets their size, refresh rate and position.
 
 ```sh
 sudo pacman -S --needed wlr-randr
-host/install.sh                 # answer "y" when asked about the vkms helper
+host/install.sh                 # outside Sway/Hyprland: answer "y" for the vkms helper
 framewall install
 ```
 
@@ -423,9 +428,7 @@ scaled into the smaller stream).
 - Windows: test on real hardware; later a one-file installer (`.exe`)
   instead of the zip.
 - GNOME (Mutter) backend. Wayland only: no X11.
-- Native virtual outputs where a compositor has them (Sway `create_output`,
-  Hyprland headless outputs, niri once its virtual outputs land) instead of
-  vkms.
+- niri's own virtual outputs instead of vkms, once they land in niri.
 
 ## License
 

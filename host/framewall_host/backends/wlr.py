@@ -2,7 +2,8 @@
 the wlr protocols (labwc, Wayfire, river, COSMIC, ...).
 
 - Screens are read and moved with wlr-output-management, through `wlr-randr`.
-- Virtual monitors come from vkms (see vkms.py), on any of them.
+- Virtual monitors: Sway's and Hyprland's own headless outputs there,
+  vkms (see vkms.py) everywhere else (wlr_virtual.py).
 - Sunshine captures with wlr-screencopy (`capture = wlr`); its
   `output_name = workspace` (sunshine/0006) combines the screens in the
   wall's rectangle into one stream.
@@ -16,7 +17,7 @@ import time
 
 from ..config import Preset
 from ..plan import Screen
-from . import HostError, vkms
+from . import HostError, wlr_virtual
 from .linux import LinuxBackend
 from .linux import run as _run
 
@@ -27,9 +28,9 @@ _ROTATED = {"90", "270", "flipped-90", "flipped-270"}
 def compositor_name() -> str:
     if os.environ.get("NIRI_SOCKET"):
         return "niri"
-    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+    if wlr_virtual.hyprland_signature():
         return "Hyprland"
-    if os.environ.get("SWAYSOCK"):
+    if wlr_virtual.sway_socket():
         return "Sway"
     desk = os.environ.get("XDG_CURRENT_DESKTOP", "").split(":")[0]
     return desk or "The compositor"
@@ -42,6 +43,12 @@ class WlrBackend(LinuxBackend):
     @property
     def compositor_label(self) -> str:
         return compositor_name()
+
+    @property
+    def virt(self):
+        if not hasattr(self, "_virt"):
+            self._virt = wlr_virtual.pick()
+        return self._virt
 
     # ---- screens -------------------------------------------------------------
     def _outputs(self) -> list[dict]:
@@ -70,8 +77,8 @@ class WlrBackend(LinuxBackend):
             name = o["name"]
             pos = o.get("position") or {"x": 0, "y": 0}
             out.append(Screen(name, pos["x"], pos["y"], round(w / scale), round(h / scale), scale,
-                              # HEADLESS-n: a compositor's own virtual output (Sway, Hyprland, niri)
-                              physical=name not in ours and not name.startswith("HEADLESS-"),
+                              # HEADLESS-n, FRAMEWALL-n: a compositor's own virtual outputs
+                              physical=name not in ours and not name.startswith(("HEADLESS-", "FRAMEWALL-")),
                               ours=name in ours, primary=False))
         phys = [s for s in out if s.physical]
         if phys:   # no "primary" in wlr: the screen at 0,0, else the top-left one
@@ -79,14 +86,18 @@ class WlrBackend(LinuxBackend):
         return out
 
     def screens(self) -> list[Screen]:
-        return self.parse_screens(self._outputs(), set(vkms.connectors()))
+        return self.parse_screens(self._outputs(), self.virt.ours())
 
     def add_virtuals(self, preset: Preset) -> list[str]:
-        vkms.plug(preset.count)
+        try:
+            self.virt.add(preset.count)
+        except BaseException:
+            self.remove_virtuals()
+            raise
         # The compositor sees them as hotplugged monitors: wait until it uses them.
         deadline = time.monotonic() + 15
         while True:
-            names = vkms.connectors(connected_only=True)[:preset.count]
+            names = self.virt.expected(preset.count)
             enabled = {o["name"] for o in self._outputs() if o.get("enabled", True)}
             if len(names) == preset.count and all(n in enabled for n in names):
                 return names
@@ -97,18 +108,18 @@ class WlrBackend(LinuxBackend):
             time.sleep(0.2)
 
     def remove_virtuals(self) -> None:
-        if vkms.available():
-            try:
-                vkms.unplug()
-            except HostError:
-                pass
+        self.virt.remove()
 
     def apply_positions(self, positions, preset, virtual_names) -> None:
         # One call, one configuration: compositors may rearrange screens moved
         # one at a time, and Sunshine maps the mouse using the positions at
         # capture start.
         args = []
+        hypr = isinstance(self.virt, wlr_virtual.HyprlandVirtuals)
         for name, (x, y) in positions.items():
+            if preset and name in virtual_names and hypr:
+                self.virt.set_mode(name, preset.width, preset.height, preset.hz, x, y)
+                continue
             args += ["--output", name, "--pos", f"{x},{y}"]
             if preset and name in virtual_names:
                 args += ["--custom-mode", f"{preset.width}x{preset.height}@{preset.hz}Hz", "--scale", "1"]
@@ -131,9 +142,7 @@ class WlrBackend(LinuxBackend):
         if not shutil.which("wlr-randr"):
             raise HostError("wlr-randr not found (install wlr-randr)")
         self._outputs()
-        if not vkms.available():
-            raise HostError("framewall's virtual monitor helper isn't installed: run host/install.sh "
-                            "and say yes to the vkms helper")
+        self.virt.check()
 
     def service_status(self) -> str:
         lines = [self.service_units()]
@@ -141,11 +150,5 @@ class WlrBackend(LinuxBackend):
             tag = " [primary]" if s.primary else " [virtual]" if s.ours else "" if s.physical else " [other virtual]"
             lines.append(f"{s.name}{tag}: {s.width}x{s.height} at {s.x},{s.y}"
                          + (f" (scale {s.scale})" if s.scale != 1 else ""))
-        if vkms.available():
-            try:
-                lines.append(f"vkms helper: {vkms.request('status') or 'ok'}")
-            except HostError as e:
-                lines.append(str(e))
-        else:
-            lines.append("vkms helper: not installed")
+        lines.append(self.virt.status())
         return "\n".join(p for p in lines if p)
