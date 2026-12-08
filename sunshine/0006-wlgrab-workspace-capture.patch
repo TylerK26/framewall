@@ -1,4 +1,4 @@
-From ef9536550ffd58425e93f9d63edc13603f68c88c Mon Sep 17 00:00:00 2001
+From dc1fb41c53341dc5c8f712627ba3750d1b139c26 Mon Sep 17 00:00:00 2001
 From: Tyler Kindell <tylerkindell08@gmail.com>
 Date: Tue, 8 Dec 2026 12:01:05 -0800
 Subject: [PATCH] wlgrab: add 'workspace' output (outputs inside a region,
@@ -7,13 +7,16 @@ Subject: [PATCH] wlgrab: add 'workspace' output (outputs inside a region,
 Screencopy captures one output at a time, so each output that overlaps
 the region (SUNSHINE_WORKSPACE_REGION_FILE, or all outputs) is captured
 on its own and blitted into a GBM canvas that is handed to the encoder.
+With screencopy v2 every output keeps a copy_with_damage request out, so
+each delivers at its own rate and only outputs with a new frame are drawn
+again (SUNSHINE_WORKSPACE_PACED=1: ask all outputs on the stream clock).
 Display scaling is undone; rotated outputs stay black. GPU capture only.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  src/platform/linux/wayland.h  |   8 +
- src/platform/linux/wlgrab.cpp | 443 ++++++++++++++++++++++++++++++++++
- 2 files changed, 451 insertions(+)
+ src/platform/linux/wlgrab.cpp | 521 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 529 insertions(+)
 
 diff --git a/src/platform/linux/wayland.h b/src/platform/linux/wayland.h
 index 86115335..b45128b9 100644
@@ -35,7 +38,7 @@ index 86115335..b45128b9 100644
      bool allow_dmabuf {true};  ///< Whether the capture consumer can import DMA-BUF frames.
      bool with_damage {false};  ///< Ask the compositor for the next frame that differs, rather than for a frame now.
 diff --git a/src/platform/linux/wlgrab.cpp b/src/platform/linux/wlgrab.cpp
-index 810ec64e..c84f6c53 100644
+index 810ec64e..214484d1 100644
 --- a/src/platform/linux/wlgrab.cpp
 +++ b/src/platform/linux/wlgrab.cpp
 @@ -3,10 +3,13 @@
@@ -62,7 +65,7 @@ index 810ec64e..c84f6c53 100644
  #include <unistd.h>
  #include <xf86drm.h>
  
-@@ -887,6 +892,433 @@ namespace wl {
+@@ -887,6 +892,511 @@ namespace wl {
      std::map<std::uint32_t, std::vector<std::uint64_t>> intersected_modifiers;  ///< Common modifiers between compositor and encoder.
    };
  
@@ -93,6 +96,9 @@ index 810ec64e..c84f6c53 100644
 +      int src_x {}, src_y {}, src_w {}, src_h {};  ///< Logical rectangle inside the output.
 +      int dst_x {}, dst_y {}, dst_w {}, dst_h {};  ///< Where it goes in the canvas.
 +      bool have_frame {false};  ///< Whether a frame arrived since capture started.
++      bool requested_cursor {false};  ///< Cursor setting of the last request.
++      std::uint64_t serial {0};  ///< Counts this output's frames; canvases note which one they hold.
++      int stats_frames {0};  ///< Frames from this output since the last stats line.
 +    };
 +
 +    /**
@@ -103,6 +109,8 @@ index 810ec64e..c84f6c53 100644
 +      std::optional<egl::rgb_t> rgb;
 +      gl::frame_buf_t fb;
 +      egl::surface_descriptor_t sd {};
++      bool cleared {false};  ///< Whether the canvas was cleared to black once (gaps stay black).
++      std::vector<std::uint64_t> serials;  ///< Frame of each part the canvas holds (0: none).
 +    };
 +
 +    ~workspace_t() override {
@@ -152,6 +160,10 @@ index 810ec64e..c84f6c53 100644
 +        BOOST_LOG(error) << "[wlgrab] workspace capture needs xdg_output, wlr-screencopy and linux-dmabuf"sv;
 +        return -1;
 +      }
++      // copy_with_damage came with screencopy v2. SUNSHINE_WORKSPACE_PACED=1 asks every output on a clock instead.
++      const char *paced = std::getenv("SUNSHINE_WORKSPACE_PACED");
++      event_driven = interface.screencopy_version >= 2 && !(paced && *paced && *paced != '0');
++      BOOST_LOG(info) << "[wlgrab] workspace: frame capture "sv << (event_driven ? "event-driven"sv : "paced"sv);
 +      for (auto &m : interface.monitors) {
 +        m->listen(interface.output_manager);
 +      }
@@ -307,28 +319,58 @@ index 810ec64e..c84f6c53 100644
 +    }
 +
 +    /**
-+     * @brief Ask every part for a frame and wait until each has answered.
++     * @brief Ask for a frame on every output that has no request out.
++     *
++     * Event-driven, a request stays out until its output shows something new
++     * (copy_with_damage), so each output delivers at its own refresh rate and
++     * the canvas is redrawn when any of them changes. A request made with
++     * another cursor setting is withdrawn and replaced by a plain copy.
 +     */
-+    platf::capture_e request_frames(bool cursor, std::chrono::milliseconds timeout) {
++    void request_frames(bool cursor) {
 +      for (auto &p : parts) {
-+        if (p->dmabuf.status != dmabuf_t::WAITING) {
-+          p->dmabuf.with_damage = false;
++        bool pending = p->dmabuf.status == dmabuf_t::WAITING;
++        if (pending && p->requested_cursor != cursor && p->dmabuf.cancel()) {
++          pending = false;
++        }
++        if (!pending) {
++          p->dmabuf.with_damage = event_driven && p->have_frame && p->requested_cursor == cursor;
++          p->requested_cursor = cursor;
 +          p->dmabuf.listen(interface.screencopy_manager, interface.dmabuf_interface, &interface.supported_modifiers, interface.shm_interface, p->monitor->output, cursor, nullptr, false);
 +        }
 +      }
-+      const auto deadline = std::chrono::steady_clock::now() + timeout;
-+      auto waiting = [&]() {
-+        return std::ranges::any_of(parts, [](const auto &p) {
-+          return p->dmabuf.status == dmabuf_t::WAITING;
-+        });
++      wl_display_flush(display.get());
++    }
++
++    /**
++     * @brief Wait for new frames: from every output when paced (or until each
++     * output delivered once), else from at least one.
++     *
++     * @return ok when there are frames to draw, timeout, or why capture stops.
++     */
++    platf::capture_e wait_for_frames(std::chrono::milliseconds timeout) {
++      const auto start = std::chrono::steady_clock::now();
++      const auto deadline = start + timeout;
++      const bool need_all = !event_driven || std::ranges::any_of(parts, [](const auto &p) {
++        return !p->have_frame;
++      });
++      auto done = [&]() {
++        auto arrived = [](const auto &p) {
++          return p->dmabuf.status != dmabuf_t::WAITING;
++        };
++        return need_all ? std::ranges::all_of(parts, arrived) : std::ranges::any_of(parts, arrived);
 +      };
-+      while (waiting()) {
++      // Events that came in while the last frame was drawn, without blocking.
++      display.dispatch(0ms);
++      while (!done()) {
 +        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
 +        if (left.count() < 0 || !display.dispatch(left)) {
 +          return platf::capture_e::timeout;
 +        }
 +      }
 +      for (auto &p : parts) {
++        if (p->dmabuf.status == dmabuf_t::WAITING) {
++          continue;
++        }
 +        if (p->dmabuf.status == dmabuf_t::REINIT) {
 +          return platf::capture_e::reinit;
 +        }
@@ -339,9 +381,11 @@ index 810ec64e..c84f6c53 100644
 +        }
 +        const auto &v = p->monitor->viewport;
 +        if (f->sd.width != v.width || f->sd.height != v.height) {
-+          return platf::capture_e::reinit;   // the output's mode changed
++          return platf::capture_e::reinit;  // the output's mode changed
 +        }
 +        p->have_frame = true;
++        ++p->serial;
++        ++p->stats_frames;
 +      }
 +      return platf::capture_e::ok;
 +    }
@@ -351,12 +395,19 @@ index 810ec64e..c84f6c53 100644
 +     */
 +    bool compose(canvas_t &c) {
 +      gl::ctx.BindFramebuffer(GL_DRAW_FRAMEBUFFER, c.fb[0]);
-+      const float black[] {0.0f, 0.0f, 0.0f, 1.0f};
-+      gl::ctx.ClearBufferfv(GL_COLOR, 0, black);
-+      for (auto &p : parts) {
-+        if (!p->have_frame) {
++      if (!c.cleared) {
++        const float black[] {0.0f, 0.0f, 0.0f, 1.0f};
++        gl::ctx.ClearBufferfv(GL_COLOR, 0, black);
++        c.cleared = true;
++        c.serials.assign(parts.size(), 0);
++      }
++      // Only outputs with a frame this canvas doesn't hold yet are drawn again.
++      for (std::size_t i = 0; i < parts.size(); ++i) {
++        auto &p = parts[i];
++        if (!p->have_frame || c.serials[i] == p->serial) {
 +          continue;
 +        }
++        c.serials[i] = p->serial;
 +        auto *f = p->dmabuf.current_frame;
 +        auto src = egl::import_source(egl_display.get(), f->sd);
 +        if (!src) {
@@ -387,13 +438,35 @@ index 810ec64e..c84f6c53 100644
 +    }
 +
 +    platf::capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) {
-+      if (auto status = request_frames(cursor, timeout); status != platf::capture_e::ok) {
++      if (!event_driven) {
++        request_frames(cursor);
++      }
++      if (auto status = wait_for_frames(timeout); status != platf::capture_e::ok) {
 +        return status;
++      }
++      if (event_driven) {
++        // Ask for the next frames now, so the compositor fills them while this one is drawn.
++        request_frames(cursor);
 +      }
 +      auto &c = canvases[next_canvas];
 +      next_canvas = (next_canvas + 1) % num_canvases;
++      const auto compose_start = std::chrono::steady_clock::now();
 +      if (!compose(c)) {
 +        return platf::capture_e::reinit;
++      }
++      compose_total += std::chrono::steady_clock::now() - compose_start;
++      if (++stats_frames == 300) {
++        // Where a frame's time goes: waiting for each output, then drawing.
++        const auto now = std::chrono::steady_clock::now();
++        std::string line = std::format("{:.1f} fps, compose {:.2f} ms", stats_frames / std::chrono::duration<double>(now - stats_start).count(), std::chrono::duration<double, std::milli>(compose_total).count() / stats_frames);
++        for (auto &p : parts) {
++          line += std::format(", {} {:.1f} fps", p->monitor->name, p->stats_frames / std::chrono::duration<double>(now - stats_start).count());
++          p->stats_frames = 0;
++        }
++        BOOST_LOG(debug) << "[wlgrab] workspace: "sv << line;
++        stats_frames = 0;
++        compose_total = {};
++        stats_start = now;
 +      }
 +      if (!pull_free_image_cb(img_out)) {
 +        return platf::capture_e::interrupted;
@@ -419,7 +492,11 @@ index 810ec64e..c84f6c53 100644
 +      });
 +      auto next_frame = std::chrono::steady_clock::now();
 +      sleep_overshoot_logger.reset();
++      if (event_driven) {
++        request_frames(*cursor);
++      }
 +      while (true) {
++        // Paced: the clock asks for frames. Event-driven: it holds the stream to its rate.
 +        platf::handle_pacing(next_frame, delay, sleep_overshoot_logger);
 +        std::shared_ptr<platf::img_t> img_out;
 +        auto status = snapshot(pull_free_image_cb, img_out, 1000ms, *cursor);
@@ -476,8 +553,12 @@ index 810ec64e..c84f6c53 100644
 +
 +    platf::mem_type_e mem_type {};
 +    bool prefer_linear {false};
++    bool event_driven {false};  ///< Frames are asked for with copy_with_damage (screencopy v2+).
 +    std::chrono::nanoseconds delay {};
 +    std::uint64_t sequence {};
++    int stats_frames {0};  ///< Frames since the last stats line.
++    std::chrono::nanoseconds compose_total {};  ///< Summed compose time since the last stats line.
++    std::chrono::steady_clock::time_point stats_start {std::chrono::steady_clock::now()};  ///< Start of the stats period.
 +
 +    wl::display_t display;
 +    interface_t interface;
@@ -496,7 +577,7 @@ index 810ec64e..c84f6c53 100644
  }  // namespace wl
  
  namespace platf {
-@@ -899,6 +1331,14 @@ namespace platf {
+@@ -899,6 +1409,14 @@ namespace platf {
        return nullptr;
      }
  
@@ -511,7 +592,7 @@ index 810ec64e..c84f6c53 100644
      if ((hwdevice_type == platf::mem_type_e::vulkan || !wl::force_ram_capture) && wl::use_vram_capture(hwdevice_type)) {
        auto wlr = std::make_shared<wl::wlr_vram_t>();
        if (wlr->init(hwdevice_type, display_name, config)) {
-@@ -972,6 +1412,9 @@ namespace platf {
+@@ -972,6 +1490,9 @@ namespace platf {
  
      BOOST_LOG(info) << "[wlgrab] --------- End of Wayland monitor list ---------"sv;
  
