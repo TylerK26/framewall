@@ -1,0 +1,526 @@
+From ef9536550ffd58425e93f9d63edc13603f68c88c Mon Sep 17 00:00:00 2001
+From: Tyler Kindell <tylerkindell08@gmail.com>
+Date: Tue, 8 Dec 2026 12:01:05 -0800
+Subject: [PATCH] wlgrab: add 'workspace' output (outputs inside a region,
+ combined into one stream)
+
+Screencopy captures one output at a time, so each output that overlaps
+the region (SUNSHINE_WORKSPACE_REGION_FILE, or all outputs) is captured
+on its own and blitted into a GBM canvas that is handed to the encoder.
+Display scaling is undone; rotated outputs stay black. GPU capture only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/platform/linux/wayland.h  |   8 +
+ src/platform/linux/wlgrab.cpp | 443 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 451 insertions(+)
+
+diff --git a/src/platform/linux/wayland.h b/src/platform/linux/wayland.h
+index 86115335..b45128b9 100644
+--- a/src/platform/linux/wayland.h
++++ b/src/platform/linux/wayland.h
+@@ -574,6 +574,14 @@ namespace wl {
+       return current_frame == &frames[0] ? &frames[1] : &frames[0];
+     }
+ 
++    /**
++     * @brief Whether the compositor said the last frame's rows run bottom to top.
++     * @return `true` for a vertically inverted frame.
++     */
++    bool frame_y_invert() const {
++      return y_invert;
++    }
++
+     status_e status {READY};  ///< Current state of the active screencopy request, initially ready.
+     bool allow_dmabuf {true};  ///< Whether the capture consumer can import DMA-BUF frames.
+     bool with_damage {false};  ///< Ask the compositor for the next frame that differs, rather than for a frame now.
+diff --git a/src/platform/linux/wlgrab.cpp b/src/platform/linux/wlgrab.cpp
+index 810ec64e..c84f6c53 100644
+--- a/src/platform/linux/wlgrab.cpp
++++ b/src/platform/linux/wlgrab.cpp
+@@ -3,10 +3,13 @@
+  * @brief Definitions for wlgrab capture.
+  */
+ // standard includes
++#include <algorithm>
+ #include <charconv>
++#include <climits>
+ #include <cstdint>
+ #include <cstring>
+ #include <filesystem>
++#include <fstream>
+ #include <format>
+ #include <optional>
+ #include <string>
+@@ -15,7 +18,9 @@
+ #include <thread>
+ 
+ // platform includes
++#include <drm_fourcc.h>
+ #include <fcntl.h>
++#include <gbm.h>
+ #include <unistd.h>
+ #include <xf86drm.h>
+ 
+@@ -887,6 +892,433 @@ namespace wl {
+     std::map<std::uint32_t, std::vector<std::uint64_t>> intersected_modifiers;  ///< Common modifiers between compositor and encoder.
+   };
+ 
++
++  /**
++   * @brief framewall: `output_name = workspace`, the outputs inside one
++   * rectangle as one stream.
++   *
++   * The rectangle comes from the file named by SUNSHINE_WORKSPACE_REGION_FILE
++   * ("x y width height", logical coordinates), or is the bounding box of all
++   * outputs. wlr-screencopy captures one output at a time, so every output
++   * that overlaps the rectangle gets its own screencopy request, and each
++   * frame they are drawn into a canvas the size of the rectangle: a GBM
++   * buffer handed to the encoder like a captured one. Outputs with display
++   * scaling are scaled to their logical size; rotated outputs and gaps stay
++   * black. GPU capture (DMA-BUF) only.
++   */
++  class workspace_t: public platf::display_t {
++  public:
++    static constexpr int num_canvases = 3;  ///< Canvases in rotation, so the encoder never reads the one being drawn.
++
++    /**
++     * @brief One output's share of the canvas.
++     */
++    struct part_t {
++      monitor_t *monitor {};  ///< Output captured for this part.
++      dmabuf_t dmabuf;  ///< Its screencopy state and buffers.
++      int src_x {}, src_y {}, src_w {}, src_h {};  ///< Logical rectangle inside the output.
++      int dst_x {}, dst_y {}, dst_w {}, dst_h {};  ///< Where it goes in the canvas.
++      bool have_frame {false};  ///< Whether a frame arrived since capture started.
++    };
++
++    /**
++     * @brief A canvas: GBM buffer, its EGL texture and a framebuffer on it.
++     */
++    struct canvas_t {
++      gbm_bo *bo {};
++      std::optional<egl::rgb_t> rgb;
++      gl::frame_buf_t fb;
++      egl::surface_descriptor_t sd {};
++    };
++
++    ~workspace_t() override {
++      if (egl_display && raw_ctx) {
++        eglMakeCurrent(egl_display.get(), EGL_NO_SURFACE, EGL_NO_SURFACE, raw_ctx);
++      }
++      read_fb = gl::frame_buf_t {};
++      parts.clear();
++      for (auto &c : canvases) {
++        for (auto fd : c.sd.fds) {
++          if (fd >= 0) {
++            close(fd);
++          }
++        }
++        c.fb = gl::frame_buf_t {};
++        c.rgb.reset();
++        if (c.bo) {
++          gbm_bo_destroy(c.bo);
++        }
++      }
++      if (gbm) {
++        gbm_device_destroy(gbm);
++      }
++      if (gbm_fd >= 0) {
++        close(gbm_fd);
++      }
++    }
++
++    int init(platf::mem_type_e hwdevice_type, const ::video::config_t &config) {
++      mem_type = hwdevice_type;
++      delay = ::video::capture_frame_interval(config);
++      if (mem_type == platf::mem_type_e::system) {
++        BOOST_LOG(error) << "[wlgrab] workspace capture needs a hardware encoder (GPU capture)"sv;
++        return -1;
++      }
++#ifdef SUNSHINE_BUILD_CUDA
++      prefer_linear = mem_type == platf::mem_type_e::cuda && !capture_node_is_cuda_device();
++#endif
++      prefer_linear = prefer_linear || mem_type == platf::mem_type_e::vulkan;
++
++      if (display.init()) {
++        return -1;
++      }
++      interface.listen(display.registry());
++      display.roundtrip();
++      if (!interface[interface_t::XDG_OUTPUT] || !interface[interface_t::WLR_EXPORT_DMABUF] || !interface.dmabuf_interface) {
++        BOOST_LOG(error) << "[wlgrab] workspace capture needs xdg_output, wlr-screencopy and linux-dmabuf"sv;
++        return -1;
++      }
++      for (auto &m : interface.monitors) {
++        m->listen(interface.output_manager);
++      }
++      display.roundtrip();
++
++      // The rectangle: the region file, else every output.
++      int min_x = INT_MAX, min_y = INT_MAX, max_x = INT_MIN, max_y = INT_MIN;
++      for (auto &m : interface.monitors) {
++        const auto &v = m->viewport;
++        if (v.logical_width <= 0 || v.logical_height <= 0) {
++          continue;
++        }
++        min_x = std::min(min_x, v.offset_x);
++        min_y = std::min(min_y, v.offset_y);
++        max_x = std::max(max_x, v.offset_x + v.logical_width);
++        max_y = std::max(max_y, v.offset_y + v.logical_height);
++      }
++      if (const char *region_file = std::getenv("SUNSHINE_WORKSPACE_REGION_FILE"); region_file && *region_file) {
++        std::ifstream region(region_file);
++        int rx, ry, rw, rh;
++        if (region >> rx >> ry >> rw >> rh && rw > 0 && rh > 0) {
++          min_x = rx;
++          min_y = ry;
++          max_x = rx + rw;
++          max_y = ry + rh;
++          BOOST_LOG(info) << "[wlgrab] workspace region from "sv << region_file << ": "sv << rw << 'x' << rh << '+' << rx << '+' << ry;
++        }
++      }
++      if (min_x == INT_MAX) {
++        BOOST_LOG(error) << "[wlgrab] workspace capture: no outputs with known geometry"sv;
++        return -1;
++      }
++      // Even sizes: the encoders' 4:2:0 formats need them.
++      const int region_w = (max_x - min_x) & ~1;
++      const int region_h = (max_y - min_y) & ~1;
++
++      for (auto &m : interface.monitors) {
++        const auto &v = m->viewport;
++        const int x0 = std::max(min_x, v.offset_x), y0 = std::max(min_y, v.offset_y);
++        const int x1 = std::min(min_x + region_w, v.offset_x + v.logical_width);
++        const int y1 = std::min(min_y + region_h, v.offset_y + v.logical_height);
++        if (x1 <= x0 || y1 <= y0) {
++          continue;
++        }
++        if (v.transform != 0) {
++          BOOST_LOG(warning) << "[wlgrab] workspace: "sv << m->name << " is rotated, it stays black"sv;
++          continue;
++        }
++        auto part = std::make_unique<part_t>();
++        part->monitor = m.get();
++        part->src_x = x0 - v.offset_x;
++        part->src_y = y0 - v.offset_y;
++        part->src_w = x1 - x0;
++        part->src_h = y1 - y0;
++        part->dst_x = x0 - min_x;
++        part->dst_y = y0 - min_y;
++        part->dst_w = x1 - x0;
++        part->dst_h = y1 - y0;
++        BOOST_LOG(info) << "[wlgrab] workspace: "sv << m->name << ' ' << part->src_w << 'x' << part->src_h << " at "sv << part->dst_x << ',' << part->dst_y;
++        parts.emplace_back(std::move(part));
++      }
++      if (parts.empty()) {
++        BOOST_LOG(error) << "[wlgrab] workspace capture: no output inside the region"sv;
++        return -1;
++      }
++
++      egl_display = egl::make_display(display.get());
++      if (!egl_display) {
++        return -1;
++      }
++      auto ctx_opt = egl::make_ctx(egl_display.get());
++      if (!ctx_opt) {
++        return -1;
++      }
++      ctx = std::move(*ctx_opt);
++      raw_ctx = std::get<1>(ctx.el);
++
++      const auto render_path = platf::resolve_render_device();
++      gbm_fd = open(render_path.c_str(), O_RDWR | O_CLOEXEC);
++      gbm = gbm_fd >= 0 ? gbm_create_device(gbm_fd) : nullptr;
++      if (!gbm) {
++        BOOST_LOG(error) << "[wlgrab] workspace: can't open "sv << render_path << " for GBM"sv;
++        return -1;
++      }
++      for (auto &c : canvases) {
++        if (!make_canvas(c, region_w, region_h)) {
++          return -1;
++        }
++      }
++      read_fb = gl::frame_buf_t::make(1);
++      // Capture runs on another thread: let it take the context.
++      eglMakeCurrent(egl_display.get(), EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++
++      offset_x = min_x;
++      offset_y = min_y;
++      width = region_w;
++      height = region_h;
++      logical_width = region_w;
++      logical_height = region_h;
++      output_name = "workspace";
++      platf::desktop_geometry_t desktop;
++      for (const auto &m : interface.monitors) {
++        desktop.add(m->viewport);
++      }
++      desktop.apply(*this);
++      BOOST_LOG(info) << "[wlgrab] workspace: "sv << width << 'x' << height << '+' << offset_x << '+' << offset_y << " from "sv << parts.size() << " outputs"sv;
++      return 0;
++    }
++
++    bool make_canvas(canvas_t &c, int w, int h) {
++      if (prefer_linear) {
++        const std::uint64_t linear = DRM_FORMAT_MOD_LINEAR;
++        c.bo = gbm_bo_create_with_modifiers2(gbm, w, h, GBM_FORMAT_XRGB8888, &linear, 1, GBM_BO_USE_RENDERING);
++      } else {
++        c.bo = gbm_bo_create(gbm, w, h, GBM_FORMAT_XRGB8888, GBM_BO_USE_RENDERING);
++      }
++      if (!c.bo) {
++        BOOST_LOG(error) << "[wlgrab] workspace: can't allocate a "sv << w << 'x' << h << " canvas"sv;
++        return false;
++      }
++      c.sd.width = w;
++      c.sd.height = h;
++      c.sd.fourcc = GBM_FORMAT_XRGB8888;
++      c.sd.modifier = gbm_bo_get_modifier(c.bo);
++      c.sd.fds.fill(-1);
++      const int planes = gbm_bo_get_plane_count(c.bo);
++      if (planes <= 0 || planes > 4) {
++        return false;
++      }
++      for (int p = 0; p < planes; ++p) {
++        c.sd.fds[p] = gbm_bo_get_fd_for_plane(c.bo, p);
++        c.sd.pitches[p] = gbm_bo_get_stride_for_plane(c.bo, p);
++        c.sd.offsets[p] = gbm_bo_get_offset(c.bo, p);
++        if (c.sd.fds[p] < 0) {
++          return false;
++        }
++      }
++      c.rgb = egl::import_source(egl_display.get(), c.sd);
++      if (!c.rgb) {
++        BOOST_LOG(error) << "[wlgrab] workspace: can't import the canvas into EGL"sv;
++        return false;
++      }
++      c.fb = gl::frame_buf_t::make(1);
++      gl::ctx.BindFramebuffer(GL_DRAW_FRAMEBUFFER, c.fb[0]);
++      gl::ctx.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, (*c.rgb)->tex[0], 0);
++      const auto status = gl::ctx.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
++      gl::ctx.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++      if (status != GL_FRAMEBUFFER_COMPLETE) {
++        BOOST_LOG(error) << "[wlgrab] workspace: the canvas can't be drawn to ("sv << status << ')';
++        return false;
++      }
++      return true;
++    }
++
++    /**
++     * @brief Ask every part for a frame and wait until each has answered.
++     */
++    platf::capture_e request_frames(bool cursor, std::chrono::milliseconds timeout) {
++      for (auto &p : parts) {
++        if (p->dmabuf.status != dmabuf_t::WAITING) {
++          p->dmabuf.with_damage = false;
++          p->dmabuf.listen(interface.screencopy_manager, interface.dmabuf_interface, &interface.supported_modifiers, interface.shm_interface, p->monitor->output, cursor, nullptr, false);
++        }
++      }
++      const auto deadline = std::chrono::steady_clock::now() + timeout;
++      auto waiting = [&]() {
++        return std::ranges::any_of(parts, [](const auto &p) {
++          return p->dmabuf.status == dmabuf_t::WAITING;
++        });
++      };
++      while (waiting()) {
++        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
++        if (left.count() < 0 || !display.dispatch(left)) {
++          return platf::capture_e::timeout;
++        }
++      }
++      for (auto &p : parts) {
++        if (p->dmabuf.status == dmabuf_t::REINIT) {
++          return platf::capture_e::reinit;
++        }
++        auto *f = p->dmabuf.current_frame;
++        if (f->is_shm) {
++          BOOST_LOG(error) << "[wlgrab] workspace: "sv << p->monitor->name << " was captured to shared memory, which workspace capture can't use"sv;
++          return platf::capture_e::capture_error;
++        }
++        const auto &v = p->monitor->viewport;
++        if (f->sd.width != v.width || f->sd.height != v.height) {
++          return platf::capture_e::reinit;   // the output's mode changed
++        }
++        p->have_frame = true;
++      }
++      return platf::capture_e::ok;
++    }
++
++    /**
++     * @brief Draw every part's latest frame into the next canvas.
++     */
++    bool compose(canvas_t &c) {
++      gl::ctx.BindFramebuffer(GL_DRAW_FRAMEBUFFER, c.fb[0]);
++      const float black[] {0.0f, 0.0f, 0.0f, 1.0f};
++      gl::ctx.ClearBufferfv(GL_COLOR, 0, black);
++      for (auto &p : parts) {
++        if (!p->have_frame) {
++          continue;
++        }
++        auto *f = p->dmabuf.current_frame;
++        auto src = egl::import_source(egl_display.get(), f->sd);
++        if (!src) {
++          gl::ctx.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++          return false;
++        }
++        const auto &v = p->monitor->viewport;
++        // Logical to buffer pixels (display scaling).
++        const double sx = double(f->sd.width) / v.logical_width;
++        const double sy = double(f->sd.height) / v.logical_height;
++        int x0 = int(p->src_x * sx + 0.5), x1 = int((p->src_x + p->src_w) * sx + 0.5);
++        int y0 = int(p->src_y * sy + 0.5), y1 = int((p->src_y + p->src_h) * sy + 0.5);
++        if (p->dmabuf.frame_y_invert()) {
++          y0 = f->sd.height - y0;
++          y1 = f->sd.height - y1;
++        }
++        gl::ctx.BindFramebuffer(GL_READ_FRAMEBUFFER, read_fb[0]);
++        gl::ctx.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, (*src)->tex[0], 0);
++        // Both buffers store the top row first, so rows map straight across.
++        gl::ctx.BlitFramebuffer(x0, y0, x1, y1, p->dst_x, p->dst_y, p->dst_x + p->dst_w, p->dst_y + p->dst_h, GL_COLOR_BUFFER_BIT, (x1 - x0 == p->dst_w && std::abs(y1 - y0) == p->dst_h) ? GL_NEAREST : GL_LINEAR);
++        gl::ctx.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
++      }
++      gl::ctx.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
++      gl::ctx.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++      // The encoder reads the canvas from its own context: finish drawing first.
++      gl::ctx.Finish();
++      return true;
++    }
++
++    platf::capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) {
++      if (auto status = request_frames(cursor, timeout); status != platf::capture_e::ok) {
++        return status;
++      }
++      auto &c = canvases[next_canvas];
++      next_canvas = (next_canvas + 1) % num_canvases;
++      if (!compose(c)) {
++        return platf::capture_e::reinit;
++      }
++      if (!pull_free_image_cb(img_out)) {
++        return platf::capture_e::interrupted;
++      }
++      auto img = (egl::img_descriptor_t *) img_out.get();
++      img->reset();
++      img->sequence = ++sequence;
++      img->sd = c.sd;
++      for (auto &fd : img->sd.fds) {   // the image owns (and closes) its own copies
++        fd = fd >= 0 ? dup(fd) : -1;
++      }
++      img->frame_timestamp = std::chrono::steady_clock::now();
++      return platf::capture_e::ok;
++    }
++
++    platf::capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
++      if (!eglMakeCurrent(egl_display.get(), EGL_NO_SURFACE, EGL_NO_SURFACE, raw_ctx)) {
++        BOOST_LOG(error) << "[wlgrab] workspace: can't make the EGL context current"sv;
++        return platf::capture_e::capture_error;
++      }
++      auto release = util::fail_guard([&]() {
++        eglMakeCurrent(egl_display.get(), EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++      });
++      auto next_frame = std::chrono::steady_clock::now();
++      sleep_overshoot_logger.reset();
++      while (true) {
++        platf::handle_pacing(next_frame, delay, sleep_overshoot_logger);
++        std::shared_ptr<platf::img_t> img_out;
++        auto status = snapshot(pull_free_image_cb, img_out, 1000ms, *cursor);
++        switch (status) {
++          case platf::capture_e::reinit:
++          case platf::capture_e::capture_error:
++          case platf::capture_e::interrupted:
++            return status;
++          case platf::capture_e::timeout:
++          case platf::capture_e::ok:
++            if (!push_captured_image_cb(std::move(img_out), status == platf::capture_e::ok)) {
++              return platf::capture_e::ok;
++            }
++            break;
++          default:
++            return status;
++        }
++      }
++    }
++
++    std::shared_ptr<platf::img_t> alloc_img() override {
++      auto img = std::make_shared<egl::img_descriptor_t>();
++      img->width = width;
++      img->height = height;
++      img->sequence = 0;
++      img->serial = std::numeric_limits<decltype(img->serial)>::max();
++      img->data = nullptr;
++      img->sd.fds.fill(-1);
++      return img;
++    }
++
++    int dummy_img(platf::img_t *img) override {
++      return 0;
++    }
++
++    std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_encode_device(platf::pix_fmt_e pix_fmt) override {
++#ifdef SUNSHINE_BUILD_VAAPI
++      if (mem_type == platf::mem_type_e::vaapi) {
++        return va::make_avcodec_encode_device(width, height, 0, 0, true);
++      }
++#endif
++#ifdef SUNSHINE_BUILD_CUDA
++      if (mem_type == platf::mem_type_e::cuda) {
++        return cuda::make_avcodec_gl_encode_device(width, height, 0, 0);
++      }
++#endif
++#ifdef SUNSHINE_BUILD_VULKAN
++      if (mem_type == platf::mem_type_e::vulkan) {
++        return vk::make_avcodec_encode_device_vram(width, height, 0, 0);
++      }
++#endif
++      return std::make_unique<platf::avcodec_encode_device_t>();
++    }
++
++    platf::mem_type_e mem_type {};
++    bool prefer_linear {false};
++    std::chrono::nanoseconds delay {};
++    std::uint64_t sequence {};
++
++    wl::display_t display;
++    interface_t interface;
++    std::vector<std::unique_ptr<part_t>> parts;
++
++    egl::display_t egl_display;
++    egl::ctx_t ctx;
++    EGLContext raw_ctx {EGL_NO_CONTEXT};
++    int gbm_fd {-1};
++    gbm_device *gbm {};
++    std::array<canvas_t, num_canvases> canvases;
++    int next_canvas {0};
++    gl::frame_buf_t read_fb;
++  };
++
+ }  // namespace wl
+ 
+ namespace platf {
+@@ -899,6 +1331,14 @@ namespace platf {
+       return nullptr;
+     }
+ 
++    if (display_name == "workspace") {
++      auto workspace = std::make_shared<wl::workspace_t>();
++      if (workspace->init(hwdevice_type, config)) {
++        return nullptr;
++      }
++      return workspace;
++    }
++
+     if ((hwdevice_type == platf::mem_type_e::vulkan || !wl::force_ram_capture) && wl::use_vram_capture(hwdevice_type)) {
+       auto wlr = std::make_shared<wl::wlr_vram_t>();
+       if (wlr->init(hwdevice_type, display_name, config)) {
+@@ -972,6 +1412,9 @@ namespace platf {
+ 
+     BOOST_LOG(info) << "[wlgrab] --------- End of Wayland monitor list ---------"sv;
+ 
++    // framewall: every output in one picture (see wl::workspace_t)
++    display_names.emplace_back("workspace");
++
+     return display_names;
+   }
+ 
+-- 
+2.56.1
+

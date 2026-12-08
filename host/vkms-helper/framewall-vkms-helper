@@ -1,0 +1,143 @@
+#!/usr/bin/python3 -I
+"""framewall's virtual monitor helper (runs as root; systemd starts it per
+connection on /run/framewall-vkms.sock, which only the user it was
+installed for can open).
+
+It reads ONE command and answers one line:
+  plug N    connect framewall's first N vkms connectors (1-8), disconnect
+            the rest; creates the vkms device first if there is none
+  unplug    disconnect them all
+  status    "ok absent" or "ok connected=N"
+
+It never removes the vkms device: compositors can crash when a display
+device disappears under them (niri 26.04 does). The device goes away at
+the next reboot, or with `framewall-vkms-helper --remove-device` (root,
+logged out).
+
+Copyright (C) 2026 framewall contributors. GPL-3.0-or-later.
+"""
+import os
+import subprocess
+import sys
+
+CONFIGFS = "/sys/kernel/config/vkms"
+INSTANCE = os.path.join(CONFIGFS, "framewall")
+MAX = 8
+CONNECTED, DISCONNECTED = "1", "2"
+
+
+def write(path, value):
+    with open(path, "w") as f:
+        f.write(value)
+
+
+def read(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def ensure_module():
+    if not os.path.isdir(CONFIGFS):
+        # create_default_dev=0: no extra monitor of vkms's own
+        subprocess.run(["/usr/bin/modprobe", "vkms", "create_default_dev=0"], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not os.path.isdir(CONFIGFS):
+        raise RuntimeError("this kernel's vkms has no configfs support (a newer kernel is needed)")
+
+
+def ensure_device():
+    """MAX connectors, each with its own CRTC, primary plane and encoder,
+    all disconnected; then enable the device."""
+    if os.path.isdir(INSTANCE) and read(os.path.join(INSTANCE, "enabled")) == "1":
+        return
+    ensure_module()
+    os.makedirs(INSTANCE, exist_ok=True)
+    for i in range(MAX):
+        plane = os.path.join(INSTANCE, "planes", f"plane{i}")
+        crtc = os.path.join(INSTANCE, "crtcs", f"crtc{i}")
+        enc = os.path.join(INSTANCE, "encoders", f"encoder{i}")
+        conn = os.path.join(INSTANCE, "connectors", f"connector{i}")
+        for d in (plane, crtc, enc, conn):
+            os.makedirs(d, exist_ok=True)
+        write(os.path.join(plane, "type"), "1")   # primary
+        for link_dir, target in ((os.path.join(plane, "possible_crtcs"), crtc),
+                                 (os.path.join(enc, "possible_crtcs"), crtc),
+                                 (os.path.join(conn, "possible_encoders"), enc)):
+            os.makedirs(link_dir, exist_ok=True)   # configfs makes it; a no-op there
+            link = os.path.join(link_dir, os.path.basename(target))
+            if not os.path.islink(link):
+                os.symlink(target, link)
+        if not os.path.exists(os.path.join(conn, "status")):
+            raise RuntimeError("this kernel's vkms can't plug connectors on the fly (a newer kernel is needed)")
+        write(os.path.join(conn, "status"), DISCONNECTED)
+    write(os.path.join(INSTANCE, "enabled"), "1")
+
+
+def set_connected(n):
+    for i in range(MAX):
+        status = os.path.join(INSTANCE, "connectors", f"connector{i}", "status")
+        want = CONNECTED if i < n else DISCONNECTED
+        if read(status) != want:
+            write(status, want)
+
+
+def connected():
+    return sum(read(os.path.join(INSTANCE, "connectors", f"connector{i}", "status")) == CONNECTED
+               for i in range(MAX))
+
+
+def handle(line):
+    words = line.split()
+    if words[:1] == ["plug"] and len(words) == 2 and words[1].isdigit() and 1 <= int(words[1]) <= MAX:
+        ensure_device()
+        set_connected(int(words[1]))
+        return "ok"
+    if words == ["unplug"]:
+        if os.path.isdir(INSTANCE):
+            set_connected(0)
+        return "ok"
+    if words == ["status"]:
+        if not os.path.isdir(INSTANCE) or read(os.path.join(INSTANCE, "enabled")) != "1":
+            return "ok absent"
+        return f"ok connected={connected()}"
+    return "error: unknown command (plug N, unplug, status)"
+
+
+def remove_device():
+    """Only for uninstalling, as root, with no graphical session using it."""
+    if not os.path.isdir(INSTANCE):
+        return
+    if read(os.path.join(INSTANCE, "enabled")) == "1":
+        set_connected(0)
+        write(os.path.join(INSTANCE, "enabled"), "0")
+    for kind, links in (("planes", "possible_crtcs"), ("encoders", "possible_crtcs"),
+                        ("connectors", "possible_encoders")):
+        base = os.path.join(INSTANCE, kind)
+        for item in os.listdir(base):
+            ld = os.path.join(base, item, links)
+            for link in os.listdir(ld):
+                os.unlink(os.path.join(ld, link))
+    for kind in ("planes", "crtcs", "encoders", "connectors"):
+        base = os.path.join(INSTANCE, kind)
+        for item in os.listdir(base):
+            os.rmdir(os.path.join(base, item))
+    os.rmdir(INSTANCE)
+
+
+def main():
+    if sys.argv[1:] == ["--remove-device"]:
+        remove_device()
+        return 0
+    line = sys.stdin.readline(256)
+    try:
+        reply = handle(line)
+    except Exception as e:   # report, don't leave the client waiting
+        reply = f"error: {e}"
+        print(f"framewall-vkms-helper: {line.strip()!r}: {e}", file=sys.stderr)
+    sys.stdout.write(reply + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

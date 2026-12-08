@@ -1,5 +1,5 @@
-"""Desktop backends: what differs between KDE Plasma, Windows, and (later)
-GNOME, Sway and Hyprland.
+"""Desktop backends: what differs between KDE Plasma (kwin), the wlroots-style
+compositors (wlr: niri, Sway, Hyprland, ...), Windows, and (later) GNOME.
 
 A backend creates and removes the virtual monitors, reads and moves the
 screens, picks the GPU and encoder, writes its part of sunshine.conf and
@@ -105,16 +105,20 @@ def detect(cfg: Config) -> Backend:
                 want = "kwin"
             elif "gnome" in desk:
                 want = "gnome"
-            elif os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-                want = "hyprland"
-            elif os.environ.get("SWAYSOCK"):
-                want = "sway"
+            elif (os.environ.get("NIRI_SOCKET") or os.environ.get("SWAYSOCK")
+                  or os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+                  or any(d in desk for d in ("niri", "sway", "hyprland", "labwc", "wayfire", "river", "cosmic"))):
+                want = "wlr"
             else:
                 want = "kwin"   # e.g. a systemd service without the session's variables
     if want == "kwin":
         from .kwin import KWinBackend
         return KWinBackend(cfg)
+    if want == "wlr":
+        from .wlr import WlrBackend
+        return WlrBackend(cfg)
     if want == "windows":
         from .windows import WindowsBackend
         return WindowsBackend(cfg)
-    raise HostError(f"the {want} desktop isn't supported yet (KDE Plasma and Windows are)")
+    raise HostError(f"the {want} desktop isn't supported yet (KDE Plasma, niri, Sway, Hyprland "
+                    "and other wlroots-style compositors, and Windows are)")

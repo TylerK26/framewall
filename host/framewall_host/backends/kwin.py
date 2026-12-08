@@ -13,45 +13,18 @@ import subprocess
 import time
 from pathlib import Path
 
-from ..config import Config, Preset
+from ..config import Preset
 from ..plan import Screen
-from . import Backend, EncoderChoice, HostError
-
-VENDORS = {"0x10de": "NVIDIA", "0x8086": "Intel", "0x1002": "AMD"}
-SERVICE = "framewall.service"
-
-
-def _run(*args: str, check: bool = False) -> subprocess.CompletedProcess:
-    return subprocess.run(args, capture_output=True, text=True, check=check)
+from . import HostError
+from .linux import LinuxBackend, boot_gpu, cards, dmabuf_main_device
+from .linux import read as _read
+from .linux import run as _run
 
 
-def _read(path: Path) -> str:
-    try:
-        return path.read_text().strip()
-    except OSError:
-        return ""
-
-
-class KWinBackend(Backend):
+class KWinBackend(LinuxBackend):
     name = "kwin"
-
-    # ---- GPU and encoder ----------------------------------------------------
-    # Sunshine must encode on the GPU KWin draws on: KWin hands it the screen
-    # as GPU buffers that only that GPU can read. On a hybrid laptop that GPU
-    # changes with the MUX mode (integrated, hybrid: Intel; discrete:
-    # NVIDIA), so `serve` works it out every time the service starts.
-
-    @staticmethod
-    def _render_node(dev: Path) -> str | None:
-        for n in sorted((dev / "drm").glob("renderD*")):
-            return f"/dev/dri/{n.name}"
-        return None
-
-    @staticmethod
-    def _cards():
-        for n in sorted(Path("/sys/class/drm").glob("card[0-9]*")):
-            if "-" not in n.name:   # not a connector
-                yield n
+    capture = "kwin"
+    compositor_label = "KWin"
 
     def compositor_gpu(self) -> Path | None:
         """The GPU KWin draws on, as its sysfs device. Tries, in order:
@@ -59,15 +32,8 @@ class KWinBackend(Backend):
           2. KWin's OpenGL vendor, matched to a GPU of that vendor, preferring
              one with a screen connected
           3. the boot GPU"""
-        if shutil.which("wayland-info"):
-            m = re.search(r"main device: 0x([0-9A-Fa-f]+)", _run("wayland-info").stdout)
-            if m:
-                d = int(m.group(1), 16)
-                maj = ((d >> 8) & 0xFFF) | ((d >> 32) & ~0xFFF)
-                mnr = (d & 0xFF) | ((d >> 12) & ~0xFF)
-                for n in Path("/sys/class/drm").iterdir():
-                    if _read(n / "dev") == f"{maj}:{mnr}":
-                        return (n / "device").resolve()
+        if dev := dmabuf_main_device():
+            return dev
         info = ""
         for q in ("qdbus6", "qdbus"):
             if shutil.which(q):
@@ -80,7 +46,7 @@ class KWinBackend(Backend):
                 "0x1002" if any(a in gl for a in ("AMD", "ATI", "Advanced Micro")) else "")
         if want:
             first = None
-            for card in self._cards():
+            for card in cards():
                 dev = (card / "device").resolve()
                 if _read(dev / "vendor") != want:
                     continue
@@ -90,47 +56,7 @@ class KWinBackend(Backend):
                         return dev
             if first:
                 return first
-        for card in self._cards():
-            if _read(card / "device" / "boot_vga") == "1":
-                return (card / "device").resolve()
-        return None
-
-    def _has_nvenc(self) -> bool:
-        """Whether the patched Sunshine was built with CUDA (sunshine/build.sh records it)."""
-        build = Path(self.cfg.sunshine).parent.parent / "share" / "framewall-build"
-        return "cuda=ON" in _read(build).splitlines()
-
-    def pick_encoder(self) -> EncoderChoice:
-        cfg = self.cfg
-        if cfg.adapter:
-            dev = Path(f"/sys/class/drm/{Path(cfg.adapter).name}/device")
-            dev = dev.resolve() if dev.exists() else None
-            node = cfg.adapter
-        else:
-            dev = self.compositor_gpu()
-            node = self._render_node(dev) if dev else None
-        vendor = _read(dev / "vendor") if dev else ""
-        enc = cfg.encoder
-        if enc == "auto":
-            enc = {"0x10de": "nvenc" if self._has_nvenc() else "vulkan",
-                   "0x8086": "vaapi", "0x1002": "vaapi"}.get(vendor, "software")
-        why = "" if cfg.encoder == "auto" else f" (set in {cfg.path or 'the config'})"
-        if cfg.encoder == "auto" and vendor == "0x10de" and enc == "vulkan":
-            why = " (this Sunshine has no NVENC: rebuild it with the CUDA toolkit installed)"
-        vname = f" ({VENDORS.get(vendor, f'vendor {vendor}')})" if vendor else ""
-        conf = []
-        # NVENC finds its GPU through CUDA; the others take the render node.
-        if enc in ("vaapi", "vulkan") and node:
-            conf.append(f"adapter_name = {node}")
-        if enc == "vaapi" and cfg.vaapi_quality != "auto":
-            conf.append(f"vaapi_quality = {cfg.vaapi_quality}")
-        env = {}
-        if vendor:   # tells Sunshine which GPU KWin's frames come from (patch 0002)
-            env["SUNSHINE_CAPTURE_GPU_VENDOR"] = vendor
-        return EncoderChoice(enc, f"KWin draws on {node or 'an unknown GPU'}{vname}: encoder {enc}{why}", conf, env)
-
-    def sunshine_conf(self, choice: EncoderChoice) -> list[str]:
-        return ["capture = kwin", "output_name = workspace", f"encoder = {choice.encoder}", *choice.conf]
+        return boot_gpu()
 
     # ---- screens --------------------------------------------------------------
     def _json(self) -> dict:
@@ -237,40 +163,8 @@ class KWinBackend(Backend):
         if not shutil.which("kscreen-doctor"):
             raise HostError("kscreen-doctor not found (install kscreen)")
 
-    def install_service(self) -> None:
-        unit_dir = Path.home() / ".config" / "systemd" / "user"
-        unit_dir.mkdir(parents=True, exist_ok=True)
-        cmd = " ".join(self.self_command())
-        (unit_dir / SERVICE).write_text(f"""[Unit]
-Description=framewall: Sunshine monitor wall (virtual monitors on demand)
-PartOf=graphical-session.target
-After=graphical-session.target
-
-[Service]
-Environment=FRAMEWALL_BACKEND={self.name}
-ExecStart={cmd} serve
-ExecStopPost={cmd} down
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=graphical-session.target
-""")
-        _run("systemctl", "--user", "daemon-reload")
-        _run("systemctl", "--user", "enable", SERVICE)
-        _run("systemctl", "--user", "restart", SERVICE)
-
-    def uninstall_service(self) -> None:
-        _run("systemctl", "--user", "disable", "--now", SERVICE)
-        (Path.home() / ".config" / "systemd" / "user" / SERVICE).unlink(missing_ok=True)
-        _run("systemctl", "--user", "daemon-reload")
-
     def service_status(self) -> str:
-        units = _run("systemctl", "--user", "list-units", "--all", "--no-legend", "framewall*").stdout.rstrip()
+        units = self.service_units()
         outs = re.sub(r"\x1b\[[0-9;]*m", "", _run("kscreen-doctor", "-o").stdout)
         geo = "\n".join(l for l in outs.splitlines() if re.match(r"^Output|.*Geometry", l))
         return "\n".join(p for p in (units, geo) if p)
-
-    def serve(self, conf_path: str, env: dict[str, str]) -> None:
-        os.environ.update(env)
-        os.execv(str(self.cfg.sunshine), [str(self.cfg.sunshine), conf_path])

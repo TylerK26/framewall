@@ -1,0 +1,22 @@
+[Unit]
+Description=framewall: plug/unplug framewall's virtual monitors (vkms)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/framewall-vkms-helper
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStartSec=30
+# It only writes /sys/kernel/config/vkms and may load the vkms module.
+CapabilityBoundingSet=CAP_SYS_MODULE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native

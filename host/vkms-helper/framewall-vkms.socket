@@ -1,0 +1,14 @@
+[Unit]
+Description=framewall: virtual monitor (vkms) helper socket
+
+[Socket]
+ListenStream=/run/framewall-vkms.sock
+# Only this user can ask for virtual monitors (install.sh fills it in).
+SocketUser=@USER@
+SocketGroup=root
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

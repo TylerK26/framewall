@@ -19,6 +19,9 @@
 #         stream.
 #   0005  Windows: foveated streaming in the D3D11 converter (0003's shared
 #         code moves to src/framewall_fovea*.h).
+#   0006  `output_name = workspace` for wlr-screencopy capture (niri, Sway,
+#         Hyprland, ...): every screen inside SUNSHINE_WORKSPACE_REGION_FILE
+#         is captured on its own and drawn into one GPU buffer.
 # The Windows build is GitHub Actions' (.github/workflows/windows.yml); this
 # script builds for Linux. 0004/0005 change nothing on Linux.
 #
