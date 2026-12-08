@@ -62,12 +62,16 @@ class WlrBackend(LinuxBackend):
             raise HostError("wlr-randr printed something that isn't JSON")
 
     @staticmethod
-    def parse_screens(outputs: list[dict], ours: set[str]) -> list[Screen]:
+    def parse_screens(outputs: list[dict], ours: set[str],
+                      modes: dict[str, tuple[int, int]] | None = None) -> list[Screen]:
         out = []
         for o in outputs:
             if not o.get("enabled", True):
                 continue
             mode = next((m for m in o.get("modes", []) if m.get("current")), None)
+            if not mode and o["name"] in (modes or {}):
+                w, h = modes[o["name"]]
+                mode = {"width": w, "height": h}
             if not mode:
                 continue
             w, h = mode["width"], mode["height"]
@@ -86,7 +90,7 @@ class WlrBackend(LinuxBackend):
         return out
 
     def screens(self) -> list[Screen]:
-        return self.parse_screens(self._outputs(), self.virt.ours())
+        return self.parse_screens(self._outputs(), self.virt.ours(), self.virt.modes())
 
     def add_virtuals(self, preset: Preset) -> list[str]:
         try:

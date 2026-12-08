@@ -29,6 +29,15 @@ def out(name, x, y, w, h, scale=1.0, transform="normal", enabled=True):
 
 
 class ParseScreensTest(unittest.TestCase):
+    def test_mode_from_backend_when_output_lists_none(self):
+        # Hyprland's headless outputs come without modes over wlr-output-management.
+        bare = {"name": "FRAMEWALL-1", "enabled": True, "position": {"x": 1920, "y": 0}, "modes": []}
+        s = WlrBackend.parse_screens([out("eDP-1", 0, 0, 1920, 1200), bare], {"FRAMEWALL-1"},
+                                     {"FRAMEWALL-1": (1920, 1080)})
+        self.assertEqual([(x.name, x.width, x.height, x.ours) for x in s],
+                         [("eDP-1", 1920, 1200, False), ("FRAMEWALL-1", 1920, 1080, True)])
+        self.assertEqual(len(WlrBackend.parse_screens([bare], set())), 0)
+
     def test_physical_virtual_and_primary(self):
         s = WlrBackend.parse_screens([out("DP-1", 1920, 0, 2560, 1440), out("eDP-1", 0, 0, 1920, 1200),
                                       out("Virtual-1", 4480, 0, 1920, 1080), out("HEADLESS-1", 0, 2000, 800, 600),

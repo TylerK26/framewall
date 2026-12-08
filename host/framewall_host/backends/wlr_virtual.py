@@ -89,6 +89,10 @@ class VkmsVirtuals:
             raise HostError("framewall's virtual monitor helper isn't installed: run host/install.sh "
                             "and say yes to the vkms helper")
 
+    def modes(self) -> dict[str, tuple[int, int]]:
+        """Sizes of virtual outputs that wlr-output-management shows without a mode."""
+        return {}
+
     def status(self) -> str:
         if not vkms.available():
             return "vkms helper: not installed"
@@ -147,6 +151,10 @@ class SwayVirtuals:
     def check(self) -> None:
         self._outputs()
 
+    def modes(self) -> dict[str, tuple[int, int]]:
+        """Sizes of virtual outputs that wlr-output-management shows without a mode."""
+        return {}
+
     def status(self) -> str:
         return f"virtual monitors: {self.label}"
 
@@ -183,11 +191,30 @@ class HyprlandVirtuals:
     def expected(self, count: int) -> list[str]:
         return [f"{self.prefix}{i}" for i in range(1, count + 1)]
 
+    def modes(self) -> dict[str, tuple[int, int]]:
+        # Hyprland lists its headless outputs over wlr-output-management
+        # with no modes at all.
+        try:
+            return {m["name"]: (m["width"], m["height"]) for m in self._outputs()
+                    if m["name"].startswith(self.prefix)}
+        except (HostError, ValueError, KeyError):
+            return {}
+
     def set_mode(self, name: str, width: int, height: int, hz: int, x: int, y: int) -> None:
-        # Hyprland's monitor rules, rather than wlr-output-management, for a mode it has never seen.
+        # Hyprland's monitor rules, rather than wlr-output-management, for a
+        # mode it has never seen: `keyword monitor` with a hyprlang config,
+        # hl.monitor{} with a Lua one (Hyprland 0.57+, where `keyword` is an
+        # "unknown request").
         r = self._ctl("keyword", "monitor", f"{name},{width}x{height}@{hz},{x}x{y},1")
-        if r.returncode != 0 or "ok" not in r.stdout:
-            raise HostError(f"Hyprland couldn't set {name} to {width}x{height}@{hz}: {r.stdout.strip()}")
+        if r.returncode == 0 and r.stdout.strip() == "ok":
+            return
+        lua = (f'hl.monitor({{output = "{name}", mode = "{width}x{height}@{hz}", '
+               f'position = "{x}x{y}", scale = 1}})')
+        r2 = self._ctl("eval", lua)
+        if r2.returncode == 0 and r2.stdout.strip() == "ok":
+            return
+        raise HostError(f"Hyprland couldn't set {name} to {width}x{height}@{hz}: "
+                        f"{r.stdout.strip() or r.stderr.strip()}; {r2.stdout.strip() or r2.stderr.strip()}")
 
     def remove(self) -> None:
         for name in self.ours():

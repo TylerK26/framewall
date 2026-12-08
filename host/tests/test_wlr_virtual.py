@@ -1,4 +1,4 @@
-"""Virtual monitor sources of the wlr backend (fake runtime dir, fake swaymsg)."""
+"""Virtual monitor sources of the wlr backend (fake runtime dir, fake swaymsg/hyprctl)."""
 import json
 import os
 import sys
@@ -97,6 +97,41 @@ class SwayVirtuals(unittest.TestCase):
                 v2.remove()
                 self.assertEqual(json.loads(state.read_text())["names"], ["eDP-1", "HEADLESS-1"])
                 self.assertEqual(v2.ours(), set())
+
+
+# A hyprctl stand-in for Hyprland 0.57 with a Lua config: `keyword` is an
+# unknown request, `eval` records the Lua it was given.
+FAKE_HYPRCTL = r'''#!/usr/bin/env python3
+import json, os, sys
+a = sys.argv[1:]
+if a[:3] == ["-j", "monitors", "all"]:
+    print(json.dumps([{"name": "eDP-1", "width": 1920, "height": 1200},
+                      {"name": "FRAMEWALL-1", "width": 1920, "height": 1080}]))
+elif a[:1] == ["keyword"]:
+    print("unknown request")
+elif a[:1] == ["eval"]:
+    open(os.environ["FAKE_HYPR_LOG"], "a").write(a[1] + "\n")
+    print("ok")
+else:
+    sys.exit(2)
+'''
+
+
+class HyprlandVirtuals(unittest.TestCase):
+    def test_lua_config_mode_and_sizes(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "hyprctl").write_text(FAKE_HYPRCTL)
+            (d / "hyprctl").chmod(0o755)
+            log = d / "eval.log"
+            with mock.patch.dict(os.environ, {"PATH": f"{d}:{os.environ['PATH']}", "FAKE_HYPR_LOG": str(log)}):
+                v = wlr_virtual.HyprlandVirtuals("sig")
+                v.set_mode("FRAMEWALL-1", 1920, 1080, 144, -1920, 60)
+                self.assertEqual(log.read_text().strip(),
+                                 'hl.monitor({output = "FRAMEWALL-1", mode = "1920x1080@144", '
+                                 'position = "-1920x60", scale = 1})')
+                # wlr-output-management shows Hyprland's headless outputs without modes.
+                self.assertEqual(v.modes(), {"FRAMEWALL-1": (1920, 1080)})
 
 
 if __name__ == "__main__":
