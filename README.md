@@ -7,8 +7,10 @@ screens plus any number of **virtual monitors**, captured together as **one**
 stream and shown as separate curved panels side by side around you.
 
 Built for the **Steam Frame**, with a **KDE Plasma** (Linux) or **Windows 10/11**
-PC as the host. Windows support is new and still being tested; GNOME,
-Sway/wlroots and Hyprland are next (see [Roadmap](#roadmap)).
+PC as the host. Windows support is new and still being tested, and so is
+support for **niri, Sway, Hyprland and other wlroots-style compositors**
+([Other Wayland compositors](#other-wayland-compositors-niri-sway-hyprland)).
+GNOME is next (see [Roadmap](#roadmap)).
 
 - **One stream for the whole wall.** No juggling a stream per monitor.
 - **Virtual monitors on demand.** They exist only while you're connected and
@@ -70,6 +72,9 @@ Sway/wlroots and Hyprland are next (see [Roadmap](#roadmap)).
 - The patched Sunshine, built with `sunshine/build.sh` (installs to
   `~/.local/opt/sunshine-wall`; your regular Sunshine package stays as is)
 - The physical screens you include must use **100% scaling**
+
+**Host (niri, Sway, Hyprland, ...)**: see
+[Other Wayland compositors](#other-wayland-compositors-niri-sway-hyprland).
 
 **Host (Windows)**: see [Windows host](#windows-host).
 
@@ -259,6 +264,40 @@ ports above). The link is TLS using Moonlight's pairing: the editor accepts
 only headsets paired with this PC's Sunshine, and the headset only talks to
 the PC it paired with, so nobody else on the network can move the panels.
 
+## Other Wayland compositors (niri, Sway, Hyprland)
+
+**Experimental.** Compositors that offer the wlroots protocols
+`wlr-screencopy` and `wlr-output-management` (niri, Sway, Hyprland, labwc,
+Wayfire, river, ...) share one backend (`wlr`), picked automatically. It
+needs `wlr-randr`, plus the patched Sunshine (patch 0006 adds
+`output_name = workspace` for wlr-screencopy: each screen in the wall is
+captured on its own and they're combined on the GPU).
+
+These compositors have no common way to make a virtual monitor, so framewall
+uses the kernel's **vkms** driver: one virtual graphics card with up to 8
+connectors, which framewall "plugs in" while you stream and "unplugs"
+afterwards. That needs root, so `host/install.sh` offers to install a small
+helper service (`framewall-vkms`) that can only plug and unplug those
+connectors. Your compositor sees them as ordinary monitors named
+`Virtual-1`, `Virtual-2`, ...; framewall sets their size, refresh rate and
+position.
+
+```sh
+sudo pacman -S --needed wlr-randr
+host/install.sh                 # answer "y" when asked about the vkms helper
+framewall install
+```
+
+To remove everything: `host/install.sh --uninstall` (your config in
+`~/.config/framewall` is kept). The helper alone:
+`sudo host/vkms-helper/install.sh --uninstall`. The vkms card itself stays
+until the next reboot: removing it while the compositor runs can crash the
+compositor (seen on niri).
+
+Scaled screens are captured at their logical size (a 2560x1440 screen at 200%
+streams as 1280x720), and rotated screens stay black; use 100% and no
+rotation for screens in the wall.
+
 ## Windows host
 
 Windows 10 21H2+ or 11 (64-bit) with a GPU that has a hardware encoder
@@ -366,8 +405,8 @@ scaled into the smaller stream).
 
 ## Known limitations
 
-- Linux: KDE Plasma (KWin) only for now: the capture and the virtual monitors
-  use KWin protocols. See the roadmap.
+- Linux: KDE Plasma (KWin), and experimentally niri, Sway, Hyprland and
+  other wlroots-style compositors. No GNOME yet. See the roadmap.
 - Linux: screens must use 100% scaling.
 - Windows: see [Windows host](#windows-host).
 - `krfb-virtualmonitor` also opens a VNC server per virtual monitor (ports
@@ -383,9 +422,10 @@ scaled into the smaller stream).
 
 - Windows: test on real hardware; later a one-file installer (`.exe`)
   instead of the zip.
-- More Linux desktops, each a host backend (`host/framewall_host/backends/`):
-  GNOME (Mutter), Sway and other wlroots compositors, Hyprland. Wayland only:
-  no X11.
+- GNOME (Mutter) backend. Wayland only: no X11.
+- Native virtual outputs where a compositor has them (Sway `create_output`,
+  Hyprland headless outputs, niri once its virtual outputs land) instead of
+  vkms.
 
 ## License
 
