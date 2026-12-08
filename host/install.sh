@@ -58,16 +58,23 @@ if [ ! -e "$conf/config.toml" ] && [ ! -e "$conf/config" ]; then
     echo "framewall: wrote $conf/config.toml (edit the presets, then run \`framewall install\`)"
 fi
 
-# The virtual monitor helper: not on KDE (krfb-virtualmonitor), Sway or
-# Hyprland (their own headless outputs).
+# The virtual monitor helper: not on KDE (krfb-virtualmonitor), GNOME
+# (Mutter's virtual monitors), Sway or Hyprland (their own headless outputs).
 desk=$(printf '%s' "${XDG_CURRENT_DESKTOP:-}" | tr 'A-Z' 'a-z')
 case "$desk" in
-    *kde*|*plasma*|*sway*|*hyprland*) need_vkms=no ;;
+    *kde*|*plasma*|*gnome*|*sway*|*hyprland*) need_vkms=no ;;
     *) need_vkms=yes ;;
 esac
-case "$desk" in *kde*|*plasma*) ;; *)
-    command -v wlr-randr >/dev/null ||
-        echo "framewall: also install wlr-randr (e.g. pacman -S wlr-randr): it arranges the screens" ;;
+case "$desk" in
+    *kde*|*plasma*) ;;
+    *gnome*)
+        python3 -c "import gi; gi.require_version('Gst', '1.0'); from gi.repository import Gst; Gst.init(None); \
+import sys; sys.exit(Gst.ElementFactory.find('pipewiresrc') is None)" 2>/dev/null ||
+            echo "framewall: also install PyGObject and GStreamer's PipeWire plugin" \
+                 "(e.g. pacman -S python-gobject gst-plugin-pipewire): they keep the virtual monitors open" ;;
+    *)
+        command -v wlr-randr >/dev/null ||
+            echo "framewall: also install wlr-randr (e.g. pacman -S wlr-randr): it arranges the screens" ;;
 esac
 if [ "$need_vkms" = yes ]; then
     if [ -e /etc/systemd/system/framewall-vkms.socket ] &&

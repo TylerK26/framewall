@@ -9,8 +9,8 @@ stream and shown as separate curved panels side by side around you.
 Built for the **Steam Frame**, with a **KDE Plasma** (Linux) or **Windows 10/11**
 PC as the host. Windows support is new and still being tested, and so is
 support for **niri, Sway, Hyprland and other wlroots-style compositors**
-([Other Wayland compositors](#other-wayland-compositors-niri-sway-hyprland)).
-GNOME is next (see [Roadmap](#roadmap)).
+([Other Wayland compositors](#other-wayland-compositors-niri-sway-hyprland))
+and for **GNOME** ([GNOME](#gnome)).
 
 - **One stream for the whole wall.** No juggling a stream per monitor.
 - **Virtual monitors on demand.** They exist only while you're connected and
@@ -75,6 +75,8 @@ GNOME is next (see [Roadmap](#roadmap)).
 
 **Host (niri, Sway, Hyprland, ...)**: see
 [Other Wayland compositors](#other-wayland-compositors-niri-sway-hyprland).
+
+**Host (GNOME)**: see [GNOME](#gnome).
 
 **Host (Windows)**: see [Windows host](#windows-host).
 
@@ -303,6 +305,36 @@ Scaled screens are captured at their logical size (a 2560x1440 screen at 200%
 streams as 1280x720), and rotated screens stay black; use 100% and no
 rotation for screens in the wall.
 
+## GNOME
+
+**Experimental** (tested against Mutter 51 run headless, not yet on a real
+GNOME desktop). The `gnome` backend is picked automatically on GNOME
+(Wayland). Nothing runs as root:
+
+- **Virtual monitors** are Mutter's own: each one is a "virtual" screencast
+  stream (the same kind GNOME Remote Desktop uses), kept open by a small
+  process (`framewall-gnome-monitors`, a user unit) while you stream. They
+  show up in Settings as "Virtual remote monitor" and go away when it stops.
+- **Screens** are arranged through Mutter's DisplayConfig interface (the one
+  GNOME Settings uses), as a temporary configuration: nothing is saved to
+  `monitors.xml`, there's no "keep these settings?" prompt, and `down` puts
+  your screens back.
+- **Capture**: patch 0007 adds `capture = mutter`: one Mutter screencast of
+  the wall's rectangle (`RecordArea`).
+
+It needs PyGObject and GStreamer's PipeWire plugin (`framewall install`
+checks):
+
+```sh
+sudo pacman -S --needed python-gobject gst-plugin-pipewire     # Arch
+sudo apt install python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-pipewire  # Debian/Ubuntu
+host/install.sh
+framewall install
+```
+
+`host/install.sh --uninstall` removes it all. As on the other compositors,
+screens in the wall should use 100% scaling.
+
 ## Windows host
 
 Windows 10 21H2+ or 11 (64-bit) with a GPU that has a hardware encoder
@@ -410,8 +442,8 @@ scaled into the smaller stream).
 
 ## Known limitations
 
-- Linux: KDE Plasma (KWin), and experimentally niri, Sway, Hyprland and
-  other wlroots-style compositors. No GNOME yet. See the roadmap.
+- Linux: KDE Plasma (KWin), and experimentally GNOME, niri, Sway,
+  Hyprland and other wlroots-style compositors.
 - Linux: screens must use 100% scaling.
 - Windows: see [Windows host](#windows-host).
 - `krfb-virtualmonitor` also opens a VNC server per virtual monitor (ports
@@ -427,7 +459,7 @@ scaled into the smaller stream).
 
 - Windows: test on real hardware; later a one-file installer (`.exe`)
   instead of the zip.
-- GNOME (Mutter) backend. Wayland only: no X11.
+- GNOME: test on a real GNOME desktop. Wayland only everywhere: no X11.
 - niri's own virtual outputs instead of vkms, once they land in niri.
 
 ## License

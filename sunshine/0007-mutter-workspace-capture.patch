@@ -1,0 +1,376 @@
+From ba8fa2aba881c7e83a635234ed9fc4b0ac0824ac Mon Sep 17 00:00:00 2001
+From: Tyler Kindell <tylerkindell08@gmail.com>
+Date: Tue, 8 Dec 2026 13:56:01 -0800
+Subject: [PATCH] mutter: add 'capture = mutter' (GNOME), output_name =
+ workspace
+
+Records the region in SUNSHINE_WORKSPACE_REGION_FILE (or the bounding
+box of all monitors) through Mutter's own ScreenCast D-Bus API
+(RecordArea): one PipeWire stream spanning several monitors, no portal
+dialog or restore token. Reuses the PipeWire display; the session ends
+with the display (Mutter stops it when the D-Bus connection closes).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cmake/compile_definitions/linux.cmake |   3 +-
+ src/platform/linux/misc.cpp           |  17 ++
+ src/platform/linux/muttergrab.cpp     | 277 ++++++++++++++++++++++++++
+ 3 files changed, 296 insertions(+), 1 deletion(-)
+ create mode 100644 src/platform/linux/muttergrab.cpp
+
+diff --git a/cmake/compile_definitions/linux.cmake b/cmake/compile_definitions/linux.cmake
+index 1188d402..62aed632 100644
+--- a/cmake/compile_definitions/linux.cmake
++++ b/cmake/compile_definitions/linux.cmake
+@@ -295,7 +295,8 @@ if(PIPEWIRE_FOUND AND GIO_FOUND AND ${SUNSHINE_ENABLE_PORTAL})
+     set(PORTAL_FOUND ON)
+     add_compile_definitions(SUNSHINE_BUILD_PORTAL)
+     list(APPEND PLATFORM_TARGET_FILES
+-            "${CMAKE_SOURCE_DIR}/src/platform/linux/portalgrab.cpp")
++            "${CMAKE_SOURCE_DIR}/src/platform/linux/portalgrab.cpp"
++            "${CMAKE_SOURCE_DIR}/src/platform/linux/muttergrab.cpp")
+ endif()
+ 
+ # KWin ScreenCast (direct Wayland protocol, bypasses portal)
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+index 9e2d2a7c..29618f68 100644
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -1171,6 +1171,7 @@ namespace platf {
+ #endif
+ #ifdef SUNSHINE_BUILD_PORTAL
+       PORTAL,  ///< XDG PORTAL
++      MUTTER,  ///< framewall: Mutter ScreenCast (GNOME), `capture = mutter`
+ #endif
+       MAX_FLAGS  ///< The maximum number of flags
+     };
+@@ -1311,6 +1312,11 @@ namespace platf {
+   }
+ #endif
+ 
++#ifdef SUNSHINE_BUILD_PORTAL
++  std::vector<std::string> mutter_display_names();
++  std::shared_ptr<display_t> mutter_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
++#endif
++
+ #ifdef SUNSHINE_BUILD_KWIN
+   std::vector<std::string> kwin_display_names();
+   std::shared_ptr<display_t> kwin_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
+@@ -1346,6 +1352,9 @@ namespace platf {
+     }
+ #endif
+ #ifdef SUNSHINE_BUILD_PORTAL
++    if (sources[source::MUTTER]) {
++      return mutter_display_names();
++    }
+     if (sources[source::PORTAL]) {
+       return portal_display_names(true);
+     }
+@@ -1412,6 +1421,10 @@ namespace platf {
+     }
+ #endif
+ #ifdef SUNSHINE_BUILD_PORTAL
++    if (sources[source::MUTTER]) {
++      BOOST_LOG(info) << "Screencasting with Mutter's ScreenCast API"sv;
++      return mutter_display(hwdevice_type, display_name, config);
++    }
+     if (sources[source::PORTAL]) {
+       BOOST_LOG(info) << "Screencasting with XDG portal"sv;
+       return portal_display(hwdevice_type, display_name, config);
+@@ -1507,6 +1520,10 @@ namespace platf {
+     }
+ #endif
+ #ifdef SUNSHINE_BUILD_PORTAL
++    // framewall: GNOME's own ScreenCast API, only when asked for (no portal, no dialog).
++    if (selected_capture == "mutter" && !mutter_display_names().empty()) {
++      sources[source::MUTTER] = true;
++    }
+     if (portal_available || (config::video.capture.empty() && sources.none() && verify_portal())) {
+       sources[source::PORTAL] = true;
+     }
+diff --git a/src/platform/linux/muttergrab.cpp b/src/platform/linux/muttergrab.cpp
+new file mode 100644
+index 00000000..9e9fa044
+--- /dev/null
++++ b/src/platform/linux/muttergrab.cpp
+@@ -0,0 +1,277 @@
++/**
++ * @file src/platform/linux/muttergrab.cpp
++ * @brief framewall: GNOME (Mutter) capture of a region spanning several monitors.
++ *
++ * `capture = mutter` with `output_name = workspace` records the rectangle in
++ * the file named by SUNSHINE_WORKSPACE_REGION_FILE ("x y width height",
++ * logical coordinates), or the bounding box of all monitors, through
++ * Mutter's own ScreenCast D-Bus API (org.gnome.Mutter.ScreenCast, RecordArea):
++ * one PipeWire stream, no portal dialog. The session lives as long as this
++ * display: Mutter ends it when our D-Bus connection closes.
++ */
++// standard includes
++#include <climits>
++#include <fstream>
++#include <thread>
++
++// lib includes
++#include <gio/gio.h>
++
++// local includes
++#include "pipewire.cpp"
++
++using namespace std::literals;
++
++namespace mutter {
++  constexpr const char *SCREENCAST_NAME = "org.gnome.Mutter.ScreenCast";
++  constexpr const char *SCREENCAST_PATH = "/org/gnome/Mutter/ScreenCast";
++  constexpr const char *SCREENCAST_IFACE = "org.gnome.Mutter.ScreenCast";
++  constexpr const char *SESSION_IFACE = "org.gnome.Mutter.ScreenCast.Session";
++  constexpr const char *STREAM_IFACE = "org.gnome.Mutter.ScreenCast.Stream";
++  constexpr std::string_view workspace_output_name = "workspace"sv;
++  constexpr uint32_t CURSOR_MODE_EMBEDDED = 1;
++
++  /**
++   * @brief Open a private connection to the session bus.
++   * @return The connection, or nullptr.
++   */
++  GDBusConnection *connect_session_bus() {
++    g_autoptr(GError) err = nullptr;
++    g_autofree gchar *address = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, nullptr, &err);
++    if (!address) {
++      BOOST_LOG(error) << "[muttergrab] no session bus: "sv << (err ? err->message : "?");
++      return nullptr;
++    }
++    auto *conn = g_dbus_connection_new_for_address_sync(
++      address,
++      GDBusConnectionFlags(G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT | G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION),
++      nullptr,
++      nullptr,
++      &err
++    );
++    if (!conn) {
++      BOOST_LOG(error) << "[muttergrab] can't connect to the session bus: "sv << (err ? err->message : "?");
++    }
++    return conn;
++  }
++
++  /**
++   * @brief Whether Mutter's ScreenCast API is on the session bus.
++   */
++  bool available() {
++    GDBusConnection *conn = connect_session_bus();
++    if (!conn) {
++      return false;
++    }
++    g_autoptr(GError) err = nullptr;
++    g_autoptr(GVariant) reply = g_dbus_connection_call_sync(conn, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", g_variant_new("(s)", SCREENCAST_NAME), G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, &err);
++    gboolean has_owner = FALSE;
++    if (reply) {
++      g_variant_get(reply, "(b)", &has_owner);
++    }
++    g_dbus_connection_close_sync(conn, nullptr, nullptr);
++    g_object_unref(conn);
++    return has_owner;
++  }
++
++  /**
++   * @brief One Mutter ScreenCast session recording one area.
++   */
++  class session_t {
++  public:
++    session_t() = default;
++    session_t(const session_t &) = delete;
++    session_t &operator=(const session_t &) = delete;
++
++    ~session_t() {
++      if (conn) {
++        if (!session_path.empty()) {
++          g_dbus_connection_call_sync(conn, SCREENCAST_NAME, session_path.c_str(), SESSION_IFACE, "Stop", nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, nullptr);
++        }
++        if (subscription) {
++          g_dbus_connection_signal_unsubscribe(conn, subscription);
++        }
++        g_dbus_connection_close_sync(conn, nullptr, nullptr);
++        g_object_unref(conn);
++      }
++      if (ctx) {
++        g_main_context_unref(ctx);
++      }
++    }
++
++    /**
++     * @brief Record the area and wait for its PipeWire node.
++     * @return 0 on success.
++     */
++    int start(int x, int y, int w, int h) {
++      ctx = g_main_context_new();
++      // Signals are delivered to the thread-default context at subscription time.
++      g_main_context_push_thread_default(ctx);
++      auto pop = util::fail_guard([this]() {
++        g_main_context_pop_thread_default(ctx);
++      });
++      conn = connect_session_bus();
++      if (!conn) {
++        return -1;
++      }
++      g_autoptr(GError) err = nullptr;
++      GVariantBuilder props;
++      g_variant_builder_init(&props, G_VARIANT_TYPE("a{sv}"));
++      g_autoptr(GVariant) created = g_dbus_connection_call_sync(conn, SCREENCAST_NAME, SCREENCAST_PATH, SCREENCAST_IFACE, "CreateSession", g_variant_new("(a{sv})", &props), G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &err);
++      if (!created) {
++        BOOST_LOG(error) << "[muttergrab] CreateSession failed: "sv << err->message;
++        return -1;
++      }
++      const gchar *path = nullptr;
++      g_variant_get(created, "(&o)", &path);
++      session_path = path;
++
++      GVariantBuilder rec;
++      g_variant_builder_init(&rec, G_VARIANT_TYPE("a{sv}"));
++      g_variant_builder_add(&rec, "{sv}", "cursor-mode", g_variant_new_uint32(CURSOR_MODE_EMBEDDED));
++      g_autoptr(GVariant) recorded = g_dbus_connection_call_sync(conn, SCREENCAST_NAME, session_path.c_str(), SESSION_IFACE, "RecordArea", g_variant_new("(iiiia{sv})", x, y, w, h, &rec), G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &err);
++      if (!recorded) {
++        BOOST_LOG(error) << "[muttergrab] RecordArea "sv << w << 'x' << h << '+' << x << '+' << y << " failed: "sv << err->message;
++        return -1;
++      }
++      const gchar *stream_path = nullptr;
++      g_variant_get(recorded, "(&o)", &stream_path);
++      subscription = g_dbus_connection_signal_subscribe(conn, SCREENCAST_NAME, STREAM_IFACE, "PipeWireStreamAdded", stream_path, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, on_stream_added, this, nullptr);
++
++      g_autoptr(GVariant) started = g_dbus_connection_call_sync(conn, SCREENCAST_NAME, session_path.c_str(), SESSION_IFACE, "Start", nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &err);
++      if (!started) {
++        BOOST_LOG(error) << "[muttergrab] Start failed: "sv << err->message;
++        return -1;
++      }
++      const auto deadline = std::chrono::steady_clock::now() + 5s;
++      while (node == PW_ID_ANY && std::chrono::steady_clock::now() < deadline) {
++        if (!g_main_context_iteration(ctx, FALSE)) {
++          std::this_thread::sleep_for(5ms);
++        }
++      }
++      if (node == PW_ID_ANY) {
++        BOOST_LOG(error) << "[muttergrab] Mutter didn't announce the PipeWire stream within 5 s"sv;
++        return -1;
++      }
++      BOOST_LOG(info) << "[muttergrab] recording "sv << w << 'x' << h << '+' << x << '+' << y << " on PipeWire node "sv << node;
++      return 0;
++    }
++
++    /**
++     * @brief Whether Mutter closed the session (e.g. the monitors changed).
++     */
++    bool closed() {
++      if (ctx) {
++        while (g_main_context_iteration(ctx, FALSE)) {
++        }
++      }
++      return conn && g_dbus_connection_is_closed(conn);
++    }
++
++    uint32_t node = PW_ID_ANY;  ///< PipeWire node of the stream.
++
++  private:
++    static void on_stream_added(GDBusConnection *, const gchar *, const gchar *, const gchar *, const gchar *, GVariant *params, gpointer user_data) {
++      auto *self = static_cast<session_t *>(user_data);
++      guint32 id = 0;
++      g_variant_get(params, "(u)", &id);
++      self->node = id;
++    }
++
++    GMainContext *ctx = nullptr;
++    GDBusConnection *conn = nullptr;
++    std::string session_path;
++    guint subscription = 0;
++  };
++
++  /**
++   * @brief `output_name = workspace` on GNOME: the region as one PipeWire stream.
++   */
++  class mutter_t: public pipewire::pipewire_display_t {
++  public:
++    int configure_stream(const std::string &display_name, int &out_pipewire_fd, uint32_t &out_pipewire_node, uint64_t &out_pipewire_objectserial) override {
++      if (display_name != workspace_output_name) {
++        BOOST_LOG(warning) << "[muttergrab] only output_name = workspace is supported; capturing the workspace"sv;
++      }
++      int min_x = INT_MAX, min_y = INT_MAX, max_x = INT_MIN, max_y = INT_MIN;
++      for (const auto &m : wl::monitors()) {
++        const auto &v = m->viewport;
++        if (v.logical_width <= 0 || v.logical_height <= 0) {
++          continue;
++        }
++        min_x = std::min(min_x, v.offset_x);
++        min_y = std::min(min_y, v.offset_y);
++        max_x = std::max(max_x, v.offset_x + v.logical_width);
++        max_y = std::max(max_y, v.offset_y + v.logical_height);
++      }
++      if (const char *region_file = std::getenv("SUNSHINE_WORKSPACE_REGION_FILE"); region_file && *region_file) {
++        std::ifstream region(region_file);
++        int rx, ry, rw, rh;
++        if (region >> rx >> ry >> rw >> rh && rw > 0 && rh > 0) {
++          min_x = rx;
++          min_y = ry;
++          max_x = rx + rw;
++          max_y = ry + rh;
++          BOOST_LOG(info) << "[muttergrab] workspace region from "sv << region_file << ": "sv << rw << 'x' << rh << '+' << rx << '+' << ry;
++        }
++      }
++      if (min_x == INT_MAX) {
++        BOOST_LOG(error) << "[muttergrab] no monitors with known geometry"sv;
++        return -1;
++      }
++      session = std::make_unique<session_t>();
++      if (session->start(min_x, min_y, max_x - min_x, max_y - min_y) < 0) {
++        return -1;
++      }
++      out_pipewire_fd = -1;  // Mutter's streams are on the user's PipeWire
++      out_pipewire_node = session->node;
++      out_pipewire_objectserial = SPA_ID_INVALID;
++      output_name = std::string(workspace_output_name);
++      offset_x = min_x;
++      offset_y = min_y;
++      width = max_x - min_x;
++      height = max_y - min_y;
++      logical_width = width;
++      logical_height = height;
++      return 0;
++    }
++
++    bool check_stream_dead(platf::capture_e &out_status) override {
++      if (session && session->closed()) {
++        BOOST_LOG(warning) << "[muttergrab] Mutter ended the screencast session"sv;
++        out_status = platf::capture_e::reinit;
++        return true;
++      }
++      return false;
++    }
++
++    std::unique_ptr<session_t> session;  ///< The ScreenCast session, alive while capturing.
++  };
++}  // namespace mutter
++
++namespace platf {
++  /**
++   * @brief Create the Mutter capture backend.
++   */
++  std::shared_ptr<display_t> mutter_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
++    if (!pipewire::pipewire_display_t::init_pipewire_and_check_hwdevice_type(hwdevice_type)) {
++      BOOST_LOG(error) << "[muttergrab] Could not initialize pipewire-based display with the given hw device type."sv;
++      return nullptr;
++    }
++    auto display = std::make_shared<mutter::mutter_t>();
++    if (display->init(hwdevice_type, display_name, config)) {
++      return nullptr;
++    }
++    return display;
++  }
++
++  /**
++   * @brief Display names of the Mutter capture: just "workspace".
++   */
++  std::vector<std::string> mutter_display_names() {
++    if (!mutter::available()) {
++      return {};
++    }
++    return {std::string(mutter::workspace_output_name)};
++  }
++}  // namespace platf
+-- 
+2.56.1
+

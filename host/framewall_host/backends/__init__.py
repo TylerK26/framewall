@@ -1,5 +1,5 @@
 """Desktop backends: what differs between KDE Plasma (kwin), the wlroots-style
-compositors (wlr: niri, Sway, Hyprland, ...), Windows, and (later) GNOME.
+compositors (wlr: niri, Sway, Hyprland, ...), GNOME, and Windows.
 
 A backend creates and removes the virtual monitors, reads and moves the
 screens, picks the GPU and encoder, writes its part of sunshine.conf and
@@ -117,8 +117,11 @@ def detect(cfg: Config) -> Backend:
     if want == "wlr":
         from .wlr import WlrBackend
         return WlrBackend(cfg)
+    if want == "gnome":
+        from .gnome import GnomeBackend
+        return GnomeBackend(cfg)
     if want == "windows":
         from .windows import WindowsBackend
         return WindowsBackend(cfg)
-    raise HostError(f"the {want} desktop isn't supported yet (KDE Plasma, niri, Sway, Hyprland "
+    raise HostError(f"the {want} desktop isn't supported yet (KDE Plasma, GNOME, niri, Sway, Hyprland "
                     "and other wlroots-style compositors, and Windows are)")

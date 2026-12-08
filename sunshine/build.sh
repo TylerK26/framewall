@@ -22,6 +22,8 @@
 #   0006  `output_name = workspace` for wlr-screencopy capture (niri, Sway,
 #         Hyprland, ...): every screen inside SUNSHINE_WORKSPACE_REGION_FILE
 #         is captured on its own and drawn into one GPU buffer.
+#   0007  `capture = mutter` (GNOME): one Mutter screencast (RecordArea) of
+#         the rectangle in SUNSHINE_WORKSPACE_REGION_FILE.
 # The Windows build is GitHub Actions' (.github/workflows/windows.yml); this
 # script builds for Linux. 0004/0005 change nothing on Linux.
 #
