@@ -289,6 +289,14 @@ Virtual monitors:
 
 framewall sets their size, refresh rate and position.
 
+The service works out the desktop each time it starts (at every login), so
+one `framewall install` covers every desktop you log into. It goes by the
+session's `XDG_CURRENT_DESKTOP`, which systemd user services only see if the
+session passes it on (Plasma, GNOME and `niri-session` do; on Sway and
+Hyprland, `systemctl --user import-environment` or `uwsm` does). Otherwise it
+uses the desktop you installed on. `FRAMEWALL_BACKEND=wlr framewall install`
+(or `kwin`, `gnome`) pins one.
+
 ```sh
 sudo pacman -S --needed wlr-randr
 host/install.sh                 # outside Sway/Hyprland: answer "y" for the vkms helper

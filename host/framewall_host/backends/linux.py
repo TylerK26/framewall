@@ -132,13 +132,18 @@ class LinuxBackend(Backend):
         unit_dir = Path.home() / ".config" / "systemd" / "user"
         unit_dir.mkdir(parents=True, exist_ok=True)
         cmd = " ".join(self.self_command())
+        # The desktop is detected each time the service starts (it starts at
+        # every login), so one install covers every desktop you log into.
+        # FRAMEWALL_BACKEND set when installing pins one instead.
+        pin = os.environ.get("FRAMEWALL_BACKEND")
+        backend = f"FRAMEWALL_BACKEND={pin}" if pin else f"FRAMEWALL_DEFAULT_BACKEND={self.name}"
         (unit_dir / SERVICE).write_text(f"""[Unit]
 Description=framewall: Sunshine monitor wall (virtual monitors on demand)
 PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-Environment=FRAMEWALL_BACKEND={self.name}
+Environment={backend}
 ExecStart={cmd} serve
 ExecStopPost={cmd} down
 Restart=on-failure

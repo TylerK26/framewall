@@ -94,13 +94,17 @@ class Backend:
 
 
 def detect(cfg: Config) -> Backend:
-    """The backend for this desktop (FRAMEWALL_BACKEND overrides)."""
+    """The backend for this desktop. FRAMEWALL_BACKEND overrides it; the
+    login service sets FRAMEWALL_DEFAULT_BACKEND (the desktop `framewall
+    install` ran on) for when the session's variables don't say."""
     want = os.environ.get("FRAMEWALL_BACKEND", "")
     if not want:
         if sys.platform == "win32":
             want = "windows"
         else:
-            desk = (os.environ.get("XDG_CURRENT_DESKTOP", "") + ":" + os.environ.get("XDG_SESSION_DESKTOP", "")).lower()
+            # XDG_CURRENT_DESKTOP first: the service's environment can keep an
+            # earlier session's XDG_SESSION_DESKTOP (e.g. KDE in a niri login).
+            desk = (os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("XDG_SESSION_DESKTOP") or "").lower()
             if "kde" in desk or "plasma" in desk:
                 want = "kwin"
             elif "gnome" in desk:
@@ -109,8 +113,8 @@ def detect(cfg: Config) -> Backend:
                   or os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
                   or any(d in desk for d in ("niri", "sway", "hyprland", "labwc", "wayfire", "river", "cosmic"))):
                 want = "wlr"
-            else:
-                want = "kwin"   # e.g. a systemd service without the session's variables
+            else:   # e.g. a systemd service without the session's variables
+                want = os.environ.get("FRAMEWALL_DEFAULT_BACKEND") or "kwin"
     if want == "kwin":
         from .kwin import KWinBackend
         return KWinBackend(cfg)
