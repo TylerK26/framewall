@@ -426,8 +426,8 @@ removes SudoVDA and its certificate, `-Purge` your settings and pairing).
 
 To build the zip yourself, run the workflow (GitHub Actions → Windows →
 Run workflow; the zip is under the run's Artifacts), or follow its steps: it
-builds Sunshine with MSYS2 UCRT64 and runs `windows/package.ps1`. Tags `v*`
-build it as that version.
+builds Sunshine with MSYS2 UCRT64 and runs `windows/package.ps1`. A release
+tag (e.g. `0.3.0`) builds it as that version.
 
 ## Configuration
 
