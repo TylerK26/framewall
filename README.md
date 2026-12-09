@@ -6,11 +6,17 @@ Stream your PC's desktop to a VR headset as a **monitor wall**: your real
 screens plus any number of **virtual monitors**, captured together as **one**
 stream and shown as separate curved panels side by side around you.
 
-Built for the **Steam Frame**, with a **KDE Plasma** (Linux) or **Windows 10/11**
-PC as the host. Windows support is new and still being tested, and so is
-support for **niri, Sway, Hyprland and other wlroots-style compositors**
-([Other Wayland compositors](#other-wayland-compositors-niri-sway-hyprland))
-and for **GNOME** ([GNOME](#gnome)).
+Built for the **Steam Frame**. The host PC can run:
+
+| Host | Status |
+|---|---|
+| **KDE Plasma 6** (Wayland) | Tested |
+| **niri** | Tested ([Other Wayland compositors](#other-wayland-compositors-niri-sway-hyprland)) |
+| **Windows 10/11** | Tested on one laptop ([Windows host](#windows-host)) |
+| **Sway, Hyprland**, other wlroots-style compositors | Experimental: tested in headless/nested test sessions only |
+| **GNOME** (Wayland) | Experimental: tested against a headless Mutter only ([GNOME](#gnome)) |
+
+X11 sessions aren't supported and won't be.
 
 - **One stream for the whole wall.** No juggling a stream per monitor.
 - **Virtual monitors on demand.** They exist only while you're connected and
@@ -43,6 +49,9 @@ and for **GNOME** ([GNOME](#gnome)).
   `sunshine/0004-*.patch` adds the same `output_name = workspace` to Sunshine's
   Desktop Duplication capture (the region file is
   `SUNSHINE_WORKSPACE_REGION_FILE`).
+  The other Linux desktops work the same way with their own virtual monitors
+  and capture: wlr-screencopy for niri, Sway, Hyprland, ... (`0006-*.patch`)
+  and a Mutter screencast for GNOME (`0007-*.patch`).
 - **Headset** (`vr/`, `framewall-vr`): shows every monitor of the wall as its
   own panel, side by side on a curve around you. It's a native OpenXR app
   (Vulkan) for the Steam Frame built on Moonlight's streaming library
@@ -63,9 +72,8 @@ and for **GNOME** ([GNOME](#gnome)).
 
 ## Requirements
 
-**Host (Linux)**
-- **KDE Plasma 6 on Wayland** (tested on 6.8, CachyOS). X11 sessions aren't
-  supported and won't be.
+**Host (KDE Plasma)**
+- **KDE Plasma 6 on Wayland** (tested on 6.8, CachyOS)
 - Python 3.11 or newer
 - `krfb` (for `krfb-virtualmonitor`) and `kscreen` (`kscreen-doctor`)
 - A hardware encoder Sunshine supports (tested: Intel Arc iGPU via VAAPI)
@@ -89,8 +97,11 @@ A fast link matters: the Steam Frame's 6 GHz wireless adapter works well.
 
 ## Setup
 
-These steps are for a Linux (KDE) host. For Windows, see
-[Windows host](#windows-host), then continue at step 3.
+These steps are for a Linux host. Steps 1 and 2 are the same on every Linux
+desktop; niri, Sway, Hyprland and GNOME need a few extra packages, listed in
+their sections ([Other Wayland compositors](#other-wayland-compositors-niri-sway-hyprland),
+[GNOME](#gnome)). For Windows, see [Windows host](#windows-host), then
+continue at step 3.
 
 ### 1. Host: build the patched Sunshine
 
@@ -130,11 +141,15 @@ $EDITOR ~/.config/framewall/config.toml       # presets, encoder, GPU, port
 framewall install
 ```
 
-`host/install.sh` writes `~/.config/framewall/config.toml` from
-`host/config.example.toml` if you have no config yet. **Upgrading from the
-old shell version:** your `~/.config/framewall/config` keeps working;
-`framewall install` converts it to `config.toml` (the old file is kept as
-`config.bash-old`).
+`host/install.sh` copies framewall to `~/.local/opt/framewall-host` (with
+`framewall` and `framewall-panels` in `~/.local/bin`) and writes
+`~/.config/framewall/config.toml` from `host/config.example.toml` if you have
+no config yet. **Upgrading from v0.2 or older** (the shell version, installed
+by copying `host/framewall` to `~/.local/bin`): run `sunshine/build.sh`,
+`host/install.sh` and `framewall install` as above. Your
+`~/.config/framewall/config` keeps working: `framewall install` converts it
+to `config.toml` (the old file is kept as `config.bash-old`), and pairing is
+kept.
 
 `framewall install` prints the wall presets, the web UI address, and the
 ports to open in your firewall. Open only those; for example, with ufw and
@@ -150,6 +165,16 @@ the PC itself, so it needs no firewall rule.
 
 It runs as a systemd user service (`framewall.service`) from login. Run
 `framewall install` again after changing the config; pairing is kept.
+`host/install.sh --uninstall` removes framewall again (config and pairing
+stay in `~/.config/framewall`).
+
+The service works out the desktop each time it starts (at every login), so
+one `framewall install` covers every desktop you log into. It goes by the
+session's `XDG_CURRENT_DESKTOP`, which systemd user services only see if the
+session passes it on (Plasma, GNOME and `niri-session` do; on Sway and
+Hyprland, `systemctl --user import-environment` or `uwsm` does). Otherwise it
+uses the desktop you installed on. `FRAMEWALL_BACKEND=wlr framewall install`
+(or `kwin`, `gnome`) pins one.
 
 ### 3. Headset: pair with Moonlight
 
@@ -158,6 +183,11 @@ It runs as a systemd user service (`framewall.service`) from login. Run
 2. In Moonlight, add the host by IP and port, e.g. `192.168.1.20:48389`, and
    pair it. Enter the PIN at `https://localhost:48390` on the PC.
    I recommend using the ip given by the 6ghz wireless dongle for the lowest latency
+
+framewall-vr connects to the first reachable host whose name ends in
+" wall". If you've paired more than one framewall PC, set
+`HOST="<PC name> wall"` in `~/.config/framewall-vr.conf` on the headset to
+pick one.
 
 That's all Moonlight is needed for: framewall-vr streams on its own.
 
@@ -268,7 +298,9 @@ the PC it paired with, so nobody else on the network can move the panels.
 
 ## Other Wayland compositors (niri, Sway, Hyprland)
 
-**Experimental.** Compositors that offer the wlroots protocols
+**niri: tested** (niri 26.04, streaming to the headset). **Sway, Hyprland and
+the rest: experimental**, tested only in headless or nested test sessions
+(Sway, Hyprland 0.57). Compositors that offer the wlroots protocols
 `wlr-screencopy` and `wlr-output-management` (niri, Sway, Hyprland, labwc,
 Wayfire, river, ...) share one backend (`wlr`), picked automatically. It
 needs `wlr-randr`, plus the patched Sunshine (patch 0006 adds
@@ -288,14 +320,6 @@ Virtual monitors:
   the service's environment uses vkms on Sway and Hyprland too.)
 
 framewall sets their size, refresh rate and position.
-
-The service works out the desktop each time it starts (at every login), so
-one `framewall install` covers every desktop you log into. It goes by the
-session's `XDG_CURRENT_DESKTOP`, which systemd user services only see if the
-session passes it on (Plasma, GNOME and `niri-session` do; on Sway and
-Hyprland, `systemctl --user import-environment` or `uwsm` does). Otherwise it
-uses the desktop you installed on. `FRAMEWALL_BACKEND=wlr framewall install`
-(or `kwin`, `gnome`) pins one.
 
 ```sh
 sudo pacman -S --needed wlr-randr
@@ -347,8 +371,9 @@ screens in the wall should use 100% scaling.
 
 Windows 10 21H2+ or 11 (64-bit) with a GPU that has a hardware encoder
 (NVIDIA, AMD or Intel). Nothing to build: download
-`framewall-windows-<version>.zip` (built by GitHub Actions,
-`.github/workflows/windows.yml`), extract it, and run `install.ps1`:
+`framewall-windows-<version>.zip` from the
+[latest release](https://github.com/TylerK26/framewall/releases/latest),
+extract it, and run `install.ps1`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -394,8 +419,15 @@ Windows limitations, for now:
 - Tested on one PC so far: a laptop (Intel Arc iGPU, one screen), streaming
   to the Steam Frame.
 
-To build the zip yourself, run the workflow, or follow its steps:
-it builds Sunshine with MSYS2 UCRT64 and runs `windows/package.ps1`.
+Updating: extract the new zip and run its `install.ps1` (settings and
+pairing are kept). Uninstall:
+`%LOCALAPPDATA%\Programs\framewall\uninstall.ps1` (`-RemoveDriver` also
+removes SudoVDA and its certificate, `-Purge` your settings and pairing).
+
+To build the zip yourself, run the workflow (GitHub Actions → Windows →
+Run workflow; the zip is under the run's Artifacts), or follow its steps: it
+builds Sunshine with MSYS2 UCRT64 and runs `windows/package.ps1`. Tags `v*`
+build it as that version.
 
 ## Configuration
 
@@ -405,7 +437,7 @@ Host (`config.toml`, see `host/config.example.toml` for every setting):
 |---|---|
 | `presets` | One line per wall: `"COUNT WIDTHxHEIGHT REFRESH"`, e.g. `"2 1920x1080 144"` |
 | `physical` | Physical screens in the wall: `"all"` (default), `"primary"`, a list of output names, or `"none"`. Screens left out keep working where they are. |
-| `encoder` / `adapter` | `"auto"` (default). On Linux: the GPU KWin draws on, picked each time the service starts (VA-API on Intel/AMD, NVENC on NVIDIA if Sunshine was built with CUDA, else Vulkan), so hybrid laptops work in any MUX mode. On Windows: the GPU of the primary screen. Or set an encoder (Linux: `vaapi`, `nvenc`, `vulkan`, `software`; Windows: `nvenc`, `amdvce`, `quicksync`, `software`) and a GPU |
+| `encoder` / `adapter` | `"auto"` (default). On Linux: the GPU the desktop draws on, picked each time the service starts (VA-API on Intel/AMD, NVENC on NVIDIA if Sunshine was built with CUDA, else Vulkan), so hybrid laptops work in any MUX mode. On Windows: the GPU of the primary screen. Or set an encoder (Linux: `vaapi`, `nvenc`, `vulkan`, `software`; Windows: `nvenc`, `amdvce`, `quicksync`, `software`) and a GPU |
 | `vaapi_quality` | VA-API encoder preset: `speed` (default; the fastest, which 144 Hz walls need), `balanced`, `quality`, `auto` |
 | `fec_percent` | Error correction share of the stream (Sunshine's default is 20); more rides out bigger bursts of Wi-Fi loss |
 | `port` | Sunshine base port (separate from a normal Sunshine on 47989) |
@@ -450,15 +482,15 @@ scaled into the smaller stream).
   cause; it isn't framewall's encoder or decoder. A higher `FEC_PERCENT` or a
   lower `BITRATE_KBPS` may soften it.
 - **Hybrid laptops (Linux):** `encoder = "auto"` follows the MUX mode: in integrated and
-  hybrid mode KWin draws on the integrated GPU and framewall encodes there
+  hybrid mode the desktop draws on the integrated GPU and framewall encodes there
   (VA-API), keeping the discrete GPU free for games and asleep when idle; in
   discrete mode it encodes on the NVIDIA GPU (NVENC). Switching modes needs a
   reboot anyway, and the service picks again when it starts.
 
 ## Known limitations
 
-- Linux: KDE Plasma (KWin), and experimentally GNOME, niri, Sway,
-  Hyprland and other wlroots-style compositors.
+- Linux: KDE Plasma and niri; experimentally GNOME, Sway, Hyprland and
+  other wlroots-style compositors (see the table at the top).
 - Linux: screens must use 100% scaling.
 - Windows: see [Windows host](#windows-host).
 - `krfb-virtualmonitor` also opens a VNC server per virtual monitor (ports
@@ -467,14 +499,15 @@ scaled into the smaller stream).
   unprivileged user namespaces (on by default on Arch, Fedora and Ubuntu);
   without them `framewall up` warns, and you should keep those ports closed in
   your firewall.
-- Don't add or remove other monitors while a wall is streaming: KWin reshuffles
-  the layout and the mouse mapping goes wrong until you reconnect.
+- Don't add or remove other monitors while a wall is streaming: the desktop
+  reshuffles the layout and the mouse mapping goes wrong until you reconnect.
 
 ## Roadmap
 
-- Windows: test on real hardware; later a one-file installer (`.exe`)
-  instead of the zip.
-- GNOME: test on a real GNOME desktop. Wayland only everywhere: no X11.
+- Windows: more hardware (desktops with NVIDIA/AMD GPUs, several screens);
+  later a one-file installer (`.exe`) instead of the zip.
+- GNOME, Sway, Hyprland: test on real desktops. Wayland only everywhere: no
+  X11.
 - niri's own virtual outputs instead of vkms, once they land in niri.
 
 ## License

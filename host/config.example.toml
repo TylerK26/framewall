@@ -21,7 +21,7 @@ port = 48389
 
 # Video encoder and GPU. auto (default) picks them each time the service
 # starts:
-#   Linux: the GPU KWin draws on (its screen buffers can only be read there),
+#   Linux: the GPU the desktop draws on (its screen buffers can only be read there),
 #     so a hybrid laptop works in any MUX mode:
 #       Intel / AMD -> vaapi; NVIDIA -> nvenc (Sunshine built with the CUDA
 #       toolkit, see sunshine/build.sh), else vulkan
@@ -51,9 +51,9 @@ encoder = "auto"
 # block) and the virtual monitors are added around it.
 #   "all"          every physical screen (default)
 #   "primary"      just the primary screen
-#   "DP-1 DP-2"    these screens: KWin output names (`kscreen-doctor -o`), or
-#                  on Windows display names as `framewall status` shows them
-#                  (e.g. "\\.\DISPLAY1")
+#   "DP-1 DP-2"    these screens, by the names `framewall status` shows
+#                  (Linux output names such as eDP-1; on Windows
+#                  display names such as "\\.\DISPLAY1")
 #   "none"         virtual monitors only
 # Screens left out keep working where they are; the wall is placed to their
 # right. On Linux, screens in the wall must use 100% scaling.
