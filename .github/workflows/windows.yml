@@ -1,7 +1,8 @@
 # framewall's Windows host zip: builds framewall.exe and framewallw.exe
 # (Rust, MSVC) against FFmpeg 9.1 (BtbN's win64 GPL shared build, pinned),
 # runs the Windows crate's tests, then windows/package.ps1 adds FFmpeg's
-# DLLs, SudoVDA and ViGEmBus. The zip is uploaded as the run's artifact.
+# DLLs, SudoVDA and ViGEmBus. The zip is uploaded as the run's artifact;
+# tags like 1.0.0 also attach it to the release.
 name: windows
 
 on:
@@ -14,7 +15,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write   # the release step attaches the zip on tags
 
 concurrency:
   group: windows-${{ github.ref }}
@@ -108,3 +109,11 @@ jobs:
             dist/framewall-windows-*.zip
             dist/framewall-windows-*.zip.sha256
           if-no-files-found: error
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
+        with:
+          files: |
+            dist/framewall-windows-*.zip
+            dist/framewall-windows-*.zip.sha256
