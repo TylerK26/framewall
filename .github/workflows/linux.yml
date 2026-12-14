@@ -47,7 +47,7 @@ jobs:
         run: |
           # Release tags (1.0.0) name the package; anything else (main, a
           # pull request's N/merge) uses the commit.
-          if [ "$GITHUB_REF_TYPE" = tag ]; then version=$GITHUB_REF_NAME; else version=$(git rev-parse --short HEAD); fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=$GITHUB_REF_NAME; else version=${GITHUB_SHA::7}; fi
           dir=framewall-$version-linux-x86_64
           mkdir -p "$dir/bin"
           cp target/release/framewall target/release/framewall-vkms-helper "$dir/bin/"
