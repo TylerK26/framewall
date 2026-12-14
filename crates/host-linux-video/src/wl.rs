@@ -62,16 +62,25 @@ impl Drop for Buf {
     }
 }
 
+/// One screencopy request.
+struct Req {
+    id: u64,
+    frame: zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+    offer: Option<(u32, u32, u32)>,
+    y_invert: bool,
+    /// The buffer it copies into.
+    buf: Option<usize>,
+}
+
 struct Part {
     output: usize,
     /// Where the output goes in the wall.
     rect: Rect,
     manager: zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
-    frame: Option<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1>,
-    offer: Option<(u32, u32, u32)>,
-    flags_y_invert: bool,
+    /// Requests out, oldest first.
+    reqs: Vec<Req>,
+    next_id: u64,
     bufs: Vec<Buf>,
-    copying: Option<usize>,
     latest: Option<usize>,
     y_invert: bool,
     /// New since the last take_new: when it was captured.
@@ -84,8 +93,8 @@ struct Part {
 
 impl Drop for Part {
     fn drop(&mut self) {
-        if let Some(f) = self.frame.take() {
-            f.destroy();
+        for r in self.reqs.drain(..) {
+            r.frame.destroy();
         }
         self.bufs.clear();
         self.manager.destroy();
@@ -94,6 +103,11 @@ impl Drop for Part {
 
 pub struct State {
     gpu: Option<std::sync::Arc<Gpu>>,
+    /// Requests each output keeps out. niri serves one per redraw, so with
+    /// one out, the next is asked for only after a frame arrives, and often
+    /// misses the next redraw (about one frame in four at 144 Hz). Other
+    /// compositors serve every waiting request at once.
+    depth: usize,
     dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
     pub feedback: Feedback,
     outputs: Vec<Output>,
@@ -108,7 +122,7 @@ fn connect() -> Result<(Connection, GlobalList, EventQueue<State>)> {
 }
 
 fn new_state() -> State {
-    State { gpu: None, dmabuf: None, feedback: Feedback::default(), outputs: Vec::new(), parts: Vec::new(), fatal: None }
+    State { gpu: None, depth: 1, dmabuf: None, feedback: Feedback::default(), outputs: Vec::new(), parts: Vec::new(), fatal: None }
 }
 
 /// Binds linux-dmabuf and reads its default feedback.
@@ -154,6 +168,9 @@ impl ScreenCopy {
         let qh = queue.handle();
         let mut state = new_state();
         state.gpu = Some(gpu.clone());
+        if std::env::var_os("NIRI_SOCKET").is_some() {
+            state.depth = 2;
+        }
         read_feedback(&globals, &mut queue, &mut state)?;
         // The screencopy global, bound once per output below.
         let sc_global = globals
@@ -198,11 +215,9 @@ impl ScreenCopy {
                 output: i,
                 rect: Rect::new(l.x - region.x, l.y - region.y, l.w, l.h),
                 manager,
-                frame: None,
-                offer: None,
-                flags_y_invert: false,
+                reqs: Vec::new(),
+                next_id: 0,
                 bufs: Vec::new(),
-                copying: None,
                 latest: None,
                 y_invert: false,
                 new: None,
@@ -261,7 +276,7 @@ impl ScreenCopy {
         let now = Instant::now();
         for i in 0..self.state.parts.len() {
             let p = &self.state.parts[i];
-            if p.frame.is_none() && !p.dead && p.retry_at.is_some_and(|t| t <= now) {
+            if p.reqs.is_empty() && !p.dead && p.retry_at.is_some_and(|t| t <= now) {
                 self.state.request(i, &qh);
             }
         }
@@ -309,24 +324,38 @@ impl ScreenCopy {
 }
 
 impl State {
+    /// Keeps `depth` requests out for part `i`.
     fn request(&mut self, i: usize, qh: &QueueHandle<State>) {
         let p = &mut self.parts[i];
         let Some(output) = self.outputs[p.output].wl.as_ref() else {
             p.dead = true;
             return;
         };
-        p.offer = None;
-        p.flags_y_invert = false;
         p.retry_at = None;
-        p.frame = Some(p.manager.capture_output(1, output, qh, i));
+        while p.reqs.len() < self.depth {
+            let id = p.next_id;
+            p.next_id += 1;
+            let frame = p.manager.capture_output(1, output, qh, (i, id));
+            p.reqs.push(Req { id, frame, offer: None, y_invert: false, buf: None });
+        }
+    }
+
+    /// Stops part `i`'s requests.
+    fn cancel(&mut self, i: usize) {
+        for r in self.parts[i].reqs.drain(..) {
+            r.frame.destroy();
+        }
     }
 
     /// The compositor described the buffer it wants: copy into one.
-    fn copy(&mut self, i: usize, qh: &QueueHandle<State>) -> Result<()> {
+    fn copy(&mut self, i: usize, id: u64, qh: &QueueHandle<State>) -> Result<()> {
         let gpu = self.gpu.clone().unwrap();
         let p = &mut self.parts[i];
-        let (fourcc, w, h) = p.offer.ok_or_else(|| anyhow!("the compositor offers no DMA-BUF screencopy"))?;
-        let reuse = (0..p.bufs.len()).find(|&k| Some(k) != p.latest && (p.bufs[k].fourcc, p.bufs[k].w, p.bufs[k].h) == (fourcc, w, h));
+        let r = p.reqs.iter().position(|r| r.id == id).ok_or_else(|| anyhow!("unknown screencopy request"))?;
+        let (fourcc, w, h) = p.reqs[r].offer.ok_or_else(|| anyhow!("the compositor offers no DMA-BUF screencopy"))?;
+        // Neither the latest picture nor one being copied into.
+        let free = |p: &Part, k: usize| Some(k) != p.latest && !p.reqs.iter().any(|r| r.buf == Some(k));
+        let reuse = (0..p.bufs.len()).find(|&k| free(p, k) && (p.bufs[k].fourcc, p.bufs[k].w, p.bufs[k].h) == (fourcc, w, h));
         let idx = match reuse {
             Some(k) => k,
             None => {
@@ -360,10 +389,11 @@ impl State {
                     img.modifier
                 );
                 let buf = Buf { img, wl, fourcc, w, h };
-                // Keep the latest picture; replace the other one.
-                let spare = (0..p.bufs.len()).find(|&k| Some(k) != p.latest);
+                // Replace a free buffer (of another size) once there are
+                // enough.
+                let spare = (0..p.bufs.len()).find(|&k| free(p, k));
                 match spare {
-                    Some(k) if p.bufs.len() >= 2 => {
+                    Some(k) if p.bufs.len() > self.depth => {
                         p.bufs[k] = buf;
                         k
                     }
@@ -374,13 +404,13 @@ impl State {
                 }
             }
         };
-        let frame = p.frame.as_ref().unwrap();
+        let req = &mut p.reqs[r];
         if p.latest.is_some() {
-            frame.copy_with_damage(&p.bufs[idx].wl);
+            req.frame.copy_with_damage(&p.bufs[idx].wl);
         } else {
-            frame.copy(&p.bufs[idx].wl);
+            req.frame.copy(&p.bufs[idx].wl);
         }
-        p.copying = Some(idx);
+        req.buf = Some(idx);
         Ok(())
     }
 }
@@ -391,47 +421,53 @@ fn monotonic_now() -> Duration {
     Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
-impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, usize> for State {
+impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, (usize, u64)> for State {
     fn event(
         state: &mut Self,
         frame: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
         event: zwlr_screencopy_frame_v1::Event,
-        &i: &usize,
+        &(i, id): &(usize, u64),
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         use zwlr_screencopy_frame_v1::Event;
         let Some(p) = state.parts.get_mut(i) else { return };
+        let Some(r) = p.reqs.iter().position(|r| r.id == id) else {
+            // Cancelled.
+            return;
+        };
         match event {
-            Event::LinuxDmabuf { format, width, height } => p.offer = Some((format, width, height)),
+            Event::LinuxDmabuf { format, width, height } => p.reqs[r].offer = Some((format, width, height)),
             Event::Flags { flags } => {
-                p.flags_y_invert = matches!(flags, WEnum::Value(f) if f.contains(zwlr_screencopy_frame_v1::Flags::YInvert));
+                p.reqs[r].y_invert = matches!(flags, WEnum::Value(f) if f.contains(zwlr_screencopy_frame_v1::Flags::YInvert));
             }
             Event::BufferDone => {
-                if let Err(e) = state.copy(i, qh) {
-                    let p = &mut state.parts[i];
-                    log::error!("{}: {e:#}", state.outputs[p.output].name);
-                    frame.destroy();
-                    p.frame = None;
-                    p.dead = true;
+                if let Err(e) = state.copy(i, id, qh) {
+                    log::error!("{}: {e:#}", state.outputs[state.parts[i].output].name);
+                    state.cancel(i);
+                    state.parts[i].dead = true;
                 }
             }
             Event::Ready { tv_sec_hi, tv_sec_lo, tv_nsec } => {
                 let ts = Duration::new(((tv_sec_hi as u64) << 32) | tv_sec_lo as u64, tv_nsec);
                 let age = monotonic_now().checked_sub(ts).filter(|a| *a < Duration::from_secs(1)).unwrap_or_default();
                 let now = Instant::now();
-                p.latest = p.copying.take();
-                p.y_invert = p.flags_y_invert;
+                // Requests are served in order: an older one still out
+                // would bring an older picture, so it goes.
+                for old in p.reqs.drain(..r) {
+                    old.frame.destroy();
+                }
+                let req = p.reqs.remove(0);
+                p.latest = req.buf;
+                p.y_invert = req.y_invert;
                 p.new = Some(now.checked_sub(age).unwrap_or(now));
                 p.failures = 0;
                 frame.destroy();
-                p.frame = None;
                 state.request(i, qh);
             }
             Event::Failed => {
-                frame.destroy();
-                p.frame = None;
-                p.copying = None;
+                state.cancel(i);
+                let p = &mut state.parts[i];
                 p.failures += 1;
                 let name = &state.outputs[p.output].name;
                 if p.failures == 2 && !p.linear_only {

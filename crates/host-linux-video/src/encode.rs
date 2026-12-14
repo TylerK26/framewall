@@ -88,33 +88,55 @@ struct VaPlanes {
     uv: Image,
 }
 
-pub struct Encoder<T> {
+/// Prepares pictures for the codec: owns the surfaces the composer's
+/// picture goes into. The codec itself ([`Coder`]) can run on another thread,
+/// so one picture is encoded while the next is drawn.
+pub struct Encoder {
     pub backend: Backend,
     /// "hevc_vaapi", ...
     pub name: String,
     gpu: Arc<Gpu>,
-    ctx: *mut ff::AVCodecContext,
+    width: i32,
+    height: i32,
     device: *mut ff::AVBufferRef,
     frames: *mut ff::AVBufferRef,
-    pkt: *mut ff::AVPacket,
     /// Software: the frame the encoder reads.
     sw: *mut ff::AVFrame,
     /// VA-API / NVENC: this frame's surface.
     hw: *mut ff::AVFrame,
     yuv420p: bool,
-    pts: i64,
     /// VA-API: Vulkan writes straight into the surfaces (else the picture
     /// goes through the CPU).
     va_direct: bool,
     va: HashMap<usize, VaPlanes>,
     cuda: Option<cuda::Imported>,
+}
+
+unsafe impl Send for Encoder {}
+
+/// The codec: takes [`Picture`]s, gives back access units.
+pub struct Coder<T> {
+    ctx: *mut ff::AVCodecContext,
+    pkt: *mut ff::AVPacket,
+    pts: i64,
     infos: VecDeque<(i64, T)>,
 }
 
-unsafe impl<T: Send> Send for Encoder<T> {}
+unsafe impl<T: Send> Send for Coder<T> {}
 
-impl<T> Encoder<T> {
-    pub fn new(gpu: &Arc<Gpu>, s: &Settings) -> Result<Encoder<T>> {
+/// A picture ready for the codec (it no longer needs the composer).
+pub struct Picture(*mut ff::AVFrame);
+
+unsafe impl Send for Picture {}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        unsafe { ff::av_frame_free(&mut self.0) };
+    }
+}
+
+impl Encoder {
+    pub fn new<T>(gpu: &Arc<Gpu>, s: &Settings) -> Result<(Encoder, Coder<T>)> {
         unsafe { ff::av_log_set_level(ff::AV_LOG_ERROR) };
         let hevc = s.codec == Codec::Hevc;
         let name = match (s.backend, hevc) {
@@ -134,25 +156,32 @@ impl<T> Encoder<T> {
             backend: s.backend,
             name: name.to_string(),
             gpu: gpu.clone(),
-            ctx: unsafe { ff::avcodec_alloc_context3(codec) },
+            width: s.width as i32,
+            height: s.height as i32,
             device: ptr::null_mut(),
             frames: ptr::null_mut(),
-            pkt: unsafe { ff::av_packet_alloc() },
             sw: ptr::null_mut(),
             hw: ptr::null_mut(),
             yuv420p: false,
-            pts: 0,
             va_direct: false,
             va: HashMap::new(),
             cuda: None,
+        };
+        let coder = Coder {
+            ctx: unsafe { ff::avcodec_alloc_context3(codec) },
+            pkt: unsafe { ff::av_packet_alloc() },
+            pts: 0,
             infos: VecDeque::new(),
         };
-        unsafe { e.open(codec, s) }.with_context(|| format!("opening {name}"))?;
-        Ok(e)
+        if coder.ctx.is_null() || coder.pkt.is_null() {
+            bail!("out of memory opening {name}");
+        }
+        unsafe { e.open(coder.ctx, codec, s) }.with_context(|| format!("opening {name}"))?;
+        Ok((e, coder))
     }
 
-    unsafe fn open(&mut self, codec: *const ff::AVCodec, s: &Settings) -> Result<()> {
-        let c = &mut *self.ctx;
+    unsafe fn open(&mut self, ctx: *mut ff::AVCodecContext, codec: *const ff::AVCodec, s: &Settings) -> Result<()> {
+        let c = &mut *ctx;
         c.width = s.width as i32;
         c.height = s.height as i32;
         c.time_base = ff::AVRational { num: 1, den: s.fps as i32 };
@@ -230,7 +259,7 @@ impl<T> Encoder<T> {
                 check(ff::av_frame_get_buffer(self.sw, 64), "allocating a frame")?;
             }
         }
-        check(ff::avcodec_open2(self.ctx, codec, &mut o.0), "avcodec_open2")?;
+        check(ff::avcodec_open2(ctx, codec, &mut o.0), "avcodec_open2")?;
         if s.backend == Backend::Vaapi {
             match self.va_targets() {
                 Ok(_) => self.va_direct = true,
@@ -319,7 +348,7 @@ impl<T> Encoder<T> {
             if planes.len() != 2 {
                 bail!("the surface has {} planes (compressed?), not NV12's 2", planes.len());
             }
-            let (w, h) = ((*self.ctx).width as u32, (*self.ctx).height as u32);
+            let (w, h) = (self.width as u32, self.height as u32);
             let usage = vk::ImageUsageFlags::TRANSFER_DST;
             let import = |format: vk::Format, w: u32, h: u32, (fd, modifier, offset, pitch): (i32, u64, u32, u32)| {
                 if !self.gpu.modifiers(format, usage, false).contains(&modifier) {
@@ -333,8 +362,9 @@ impl<T> Encoder<T> {
         result
     }
 
-    /// Encodes the composer's picture; finished access units go to `out`.
-    pub fn encode(&mut self, comp: &Composer, keyframe: bool, info: T, out: &mut Vec<Packet<T>>) -> Result<()> {
+    /// Takes the composer's picture (VA-API direct: the surface
+    /// [`targets`](Self::targets) gave), for the codec.
+    pub fn picture(&mut self, comp: &Composer) -> Result<Picture> {
         unsafe {
             let frame = match self.backend {
                 Backend::Vaapi => {
@@ -344,8 +374,8 @@ impl<T> Encoder<T> {
                         let px = comp.pixels().ok_or_else(|| anyhow!("no picture"))?;
                         let mut sw = ff::av_frame_alloc();
                         (*sw).format = ff::AVPixelFormat::AV_PIX_FMT_NV12 as i32;
-                        (*sw).width = (*self.ctx).width;
-                        (*sw).height = (*self.ctx).height;
+                        (*sw).width = self.width;
+                        (*sw).height = self.height;
                         (*sw).data[0] = px.as_ptr() as *mut u8;
                         (*sw).data[1] = px.as_ptr().add(comp.uv_offset as usize) as *mut u8;
                         (*sw).linesize[0] = comp.pitch as i32;
@@ -403,6 +433,19 @@ impl<T> Encoder<T> {
                     ff::av_frame_clone(self.sw)
                 }
             };
+            if frame.is_null() {
+                bail!("no frame to encode");
+            }
+            Ok(Picture(frame))
+        }
+    }
+}
+
+impl<T> Coder<T> {
+    /// Encodes a picture; finished access units go to `out`.
+    pub fn encode(&mut self, pic: Picture, keyframe: bool, info: T, out: &mut Vec<Packet<T>>) -> Result<()> {
+        unsafe {
+            let frame = pic.0;
             (*frame).pts = self.pts;
             if keyframe {
                 (*frame).pict_type = ff::AVPictureType::AV_PICTURE_TYPE_I;
@@ -413,9 +456,8 @@ impl<T> Encoder<T> {
             }
             self.infos.push_back((self.pts, info));
             self.pts += 1;
-            let mut frame = frame;
             let r = ff::avcodec_send_frame(self.ctx, frame);
-            ff::av_frame_free(&mut frame);
+            drop(pic);
             check(r, "encoding")?;
             loop {
                 let r = ff::avcodec_receive_packet(self.ctx, self.pkt);
@@ -439,15 +481,22 @@ impl<T> Encoder<T> {
     }
 }
 
-impl<T> Drop for Encoder<T> {
+impl<T> Drop for Coder<T> {
+    fn drop(&mut self) {
+        unsafe {
+            ff::av_packet_free(&mut self.pkt);
+            ff::avcodec_free_context(&mut self.ctx);
+        }
+    }
+}
+
+impl Drop for Encoder {
     fn drop(&mut self) {
         unsafe {
             self.va.clear();
             self.cuda = None;
             ff::av_frame_free(&mut self.hw);
             ff::av_frame_free(&mut self.sw);
-            ff::av_packet_free(&mut self.pkt);
-            ff::avcodec_free_context(&mut self.ctx);
             ff::av_buffer_unref(&mut self.frames);
             ff::av_buffer_unref(&mut self.device);
         }

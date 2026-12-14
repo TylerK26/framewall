@@ -31,7 +31,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use framewall_host_api::{CaptureSpec, EncodedFrame, FrameSink, VideoConfig, VideoStream};
 
 use compose::{Composer, Source, Warp};
-use encode::{Backend, Encoder, Settings};
+use encode::{Backend, Coder, Encoder, Picture, Settings};
 use gpu::Gpu;
 
 /// Starts capturing and encoding; frames go to `sink` on the stream's
@@ -217,7 +217,9 @@ struct Pipeline {
     gpu: Arc<Gpu>,
     // Drop order: the capture and encoder go before the composer and GPU.
     capture: Capture,
-    encoder: Encoder<Info>,
+    encoder: Encoder,
+    /// Taken by `run`'s encoding thread.
+    coder: Option<Coder<Info>>,
     composer: Composer,
     cfg: VideoConfig,
 }
@@ -246,7 +248,7 @@ impl Pipeline {
             bitrate_kbps: cfg.bitrate_kbps,
             vaapi_quality: cfg.vaapi_quality.clone(),
         };
-        let mut encoder = Encoder::new(&gpu, &settings)?;
+        let (mut encoder, coder) = Encoder::new(&gpu, &settings)?;
         let composer = Composer::new(&gpu, w, h, encoder.buffer_kind())?;
         encoder.bind(&composer)?;
         let capture = match spec {
@@ -263,14 +265,39 @@ impl Pipeline {
             }
             CaptureSpec::DesktopDuplication => unreachable!(),
         };
-        Ok(Pipeline { gpu, capture, encoder, composer, cfg: cfg.clone() })
+        Ok(Pipeline { gpu, capture, encoder, coder: Some(coder), composer, cfg: cfg.clone() })
     }
 
     fn describe(&self) -> String {
         format!("{} on {} ({})", self.encoder.name, self.gpu.node.display(), self.gpu.name)
     }
 
+    /// Captures and composes on this thread and encodes on another, so a
+    /// picture is drawn (3D/compute engine) while the one before it encodes
+    /// (video engine): one after the other, the two don't fit in a 144 Hz
+    /// frame. At most one picture waits for the encoder.
     fn run(&mut self, sh: &Shared, mut sink: FrameSink) -> Result<()> {
+        let mut coder = self.coder.take().ok_or_else(|| anyhow!("the stream already ran"))?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Picture, bool, Info)>(0);
+        let encoding = std::thread::Builder::new().name("framewall-encode".into()).spawn(move || -> Result<()> {
+            let mut packets = Vec::new();
+            for (pic, keyframe, info) in rx {
+                let t = Instant::now();
+                coder.encode(pic, keyframe, info, &mut packets)?;
+                log::trace!("encode {:?}", t.elapsed());
+                for p in packets.drain(..) {
+                    sink(EncodedFrame { data: p.data, keyframe: p.keyframe, fovea: p.info.fovea, captured: p.info.captured });
+                }
+            }
+            Ok(())
+        })?;
+        let r = self.capture_loop(sh, tx);
+        let e = encoding.join().map_err(|_| anyhow!("the encoding thread panicked"))?;
+        // The encoder's error, if it stopped first, explains the loop's.
+        e.and(r)
+    }
+
+    fn capture_loop(&mut self, sh: &Shared, tx: std::sync::mpsc::SyncSender<(Picture, bool, Info)>) -> Result<()> {
         let interval = Duration::from_secs_f64(1.0 / self.cfg.fps.max(1) as f64);
         // A frame that comes late may be followed a little early (so a
         // stream at the display's own rate doesn't lose frames to jitter),
@@ -280,7 +307,6 @@ impl Pipeline {
         let mut pending: Option<Instant> = None;
         let mut fovea_used: Option<(i32, i32)> = None;
         let mut have_picture = false;
-        let mut packets = Vec::new();
         while !sh.stop.load(Ordering::Relaxed) {
             if let Some(t) = self.capture.take_new() {
                 pending = Some(pending.map_or(t, |p| p.min(t)));
@@ -300,15 +326,15 @@ impl Pipeline {
                 let targets = self.encoder.targets()?;
                 let comp = &mut self.composer;
                 self.capture.with_sources(|s| comp.compose(s, &warp, targets))?;
+                let pic = self.encoder.picture(&self.composer)?;
                 let t1 = Instant::now();
                 let captured = pending.take().unwrap_or(t0);
-                self.encoder.encode(&self.composer, keyframe, Info { captured, fovea }, &mut packets)?;
-                let t2 = Instant::now();
-                log::trace!("compose {:?}, encode {:?}", t1 - t0, t2 - t1);
-                fovea_used = fovea;
-                for p in packets.drain(..) {
-                    sink(EncodedFrame { data: p.data, keyframe: p.keyframe, fovea: p.info.fovea, captured: p.info.captured });
+                if tx.send((pic, keyframe, Info { captured, fovea })).is_err() {
+                    // The encoder stopped; `run` reports why.
+                    return Ok(());
                 }
+                log::trace!("compose {:?}, waited for the encoder {:?}", t1 - t0, t1.elapsed());
+                fovea_used = fovea;
                 next = (next + interval).max(t0 + early);
                 continue;
             }
