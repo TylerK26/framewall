@@ -21,9 +21,9 @@ needed.
 | Other wlroots-style compositors (labwc, Wayfire, river, ...) | Untested in this version |
 
 > 1.0 is a rewrite. The Sunshine-based 0.3 ran on KDE, niri and Windows;
-> 1.0 keeps every desktop it supported, but most of the new code has only
-> been tested piece by piece so far. Use 0.3 (the `main` branch's
-> releases) if you need something proven.
+> 1.0 keeps every desktop it supported. The PC and the headset both need
+> 1.0: it doesn't talk to 0.3. The old version is still there as the
+> `0.3.0` release.
 
 X11 sessions aren't supported and won't be.
 
