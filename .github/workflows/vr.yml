@@ -33,8 +33,9 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Package
         run: |
-          version=${GITHUB_REF_NAME}
-          case "$version" in [0-9]*) ;; *) version=$(git rev-parse --short HEAD) ;; esac
+          # Release tags (1.0.0) name the package; anything else (main, a
+          # pull request's N/merge) uses the commit.
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=$GITHUB_REF_NAME; else version=$(git rev-parse --short HEAD); fi
           scripts/vr/package.sh --version "$version" --out dist
       - uses: actions/upload-artifact@v4
         with:
