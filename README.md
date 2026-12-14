@@ -14,10 +14,11 @@ needed.
 | Host | Status |
 |---|---|
 | **niri** | Tested with the Steam Frame: virtual monitors, 144 Hz, foveation, input, sound, panel editing |
-| **KDE Plasma 6** (Wayland) | Untested in this version |
+| **KDE Plasma 6** (Wayland) | Tested with the Steam Frame (NVIDIA) |
 | **Windows 10/11** | Untested in this version |
-| **Sway, Hyprland**, other wlroots-style compositors (labwc, Wayfire, river, ...) | Untested in this version |
-| **GNOME** (Wayland) | Untested in this version |
+| **Sway, Hyprland** | Tested headless, without a headset: virtual monitors, screen arrangement, capture, foveation, sound |
+| **GNOME** (Wayland) | Tested headless, without a headset: virtual monitors, screen arrangement, capture, foveation, sound |
+| Other wlroots-style compositors (labwc, Wayfire, river, ...) | Untested in this version |
 
 > 1.0 is a rewrite. The Sunshine-based 0.3 ran on KDE, niri and Windows;
 > 1.0 keeps every desktop it supported, but most of the new code has only

@@ -33,6 +33,19 @@ pub fn compositor_name() -> String {
         .unwrap_or_else(|| "the compositor".into())
 }
 
+/// Whether Hyprland has applied our monitor rule to this head: scale 1, at
+/// the place asked, and the size asked when it reports a mode (headless
+/// outputs' custom modes aren't listed).
+fn hypr_rule_applied(h: &outputs::Head, ruled: &[(String, i32, i32, i32, i32)]) -> bool {
+    ruled.iter().any(|(name, w, hgt, x, y)| {
+        h.name == *name
+            && h.enabled
+            && (h.scale - 1.0).abs() < 0.01
+            && (h.x, h.y) == (*x, *y)
+            && h.mode.map(|m| (m.width, m.height) == (*w, *hgt)).unwrap_or(true)
+    })
+}
+
 pub struct WlrDesktop {
     virt: Virtuals,
 }
@@ -119,10 +132,12 @@ impl Desktop for WlrDesktop {
         // a time.
         let mut rest = Vec::new();
         let mut custom = Vec::new();
+        let mut ruled = Vec::new();
         for (name, x, y) in positions {
             let ours = virtual_names.contains(name);
             if let (Some(p), true) = (preset, ours) {
                 if self.virt.hypr_set_mode(name, p.width, p.height, p.hz, *x, *y)? {
+                    ruled.push((name.clone(), p.width as i32, p.height as i32, *x, *y));
                     continue;
                 }
                 custom.push((
@@ -133,6 +148,18 @@ impl Desktop for WlrDesktop {
             rest.push((name.clone(), *x, *y));
         }
         if !rest.is_empty() {
+            // Hyprland applies monitor rules a moment later: a configuration
+            // read before then would carry the outputs' old mode and scale
+            // and undo the rule.
+            if !ruled.is_empty() {
+                let settled = util::wait_for(Duration::from_secs(3), Duration::from_millis(50), || {
+                    let Ok(o) = Outputs::connect() else { return Ok(None) };
+                    Ok(o.heads().iter().filter(|h| hypr_rule_applied(h, &ruled)).count().eq(&ruled.len()).then_some(()))
+                })?;
+                if settled.is_none() {
+                    log::warn!("Hyprland hasn't applied the virtual monitors' mode after 3 s");
+                }
+            }
             Outputs::connect()?.apply(&rest, &custom)?;
         }
         if preset.is_some() {
@@ -163,6 +190,27 @@ impl Desktop for WlrDesktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hypr_rule_waits_for_scale_and_place() {
+        let ruled = vec![("FRAMEWALL-2".to_string(), 1920, 1080, 3200, 0)];
+        let mut h = outputs::Head {
+            name: "FRAMEWALL-2".into(),
+            enabled: true,
+            x: 1920,
+            y: 0,
+            scale: 2.0,
+            mode: Some(Mode { width: 1920, height: 1080, refresh: 60000 }),
+            ..Default::default()
+        };
+        assert!(!hypr_rule_applied(&h, &ruled), "freshly created: scale 2, wrong place");
+        (h.x, h.scale) = (3200, 1.0);
+        assert!(hypr_rule_applied(&h, &ruled));
+        h.mode = None;
+        assert!(hypr_rule_applied(&h, &ruled), "custom modes aren't listed");
+        h.name = "DP-1".into();
+        assert!(!hypr_rule_applied(&h, &ruled));
+    }
 
     /// Read-only against the live compositor: `cargo test -- --ignored live_status`.
     #[test]
