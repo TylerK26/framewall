@@ -5,12 +5,12 @@
 .DESCRIPTION
   1. As administrator (one UAC prompt): trusts SudoVDA's certificate and
      installs the SudoVDA virtual display driver, optionally ViGEmBus (the
-     headset's controllers as an Xbox controller), and opens the firewall
-     ports framewall needs (private and domain networks).
+     headset's controllers as an Xbox controller), and opens framewall's port
+     in the firewall (TCP and UDP, private and domain networks).
   2. As you: copies framewall to -InstallDir, writes
      %APPDATA%\framewall\config.toml if there is none, adds `framewall` to
-     your PATH and "Framewall panels" to the Start menu, and runs
-     `framewall install` (starts it now and at every login).
+     your PATH, and runs `framewall install` (starts it now and at every
+     login).
 
   Run it again to update; your config and pairing are kept.
 
@@ -32,44 +32,53 @@ trap {
     exit 1
 }
 $src = $PSScriptRoot
-$py = Join-Path $src 'python\python.exe'
-if (-not (Test-Path $py)) { throw "python\python.exe not found next to install.ps1: run it from the extracted framewall zip" }
+if (-not (Test-Path (Join-Path $src 'framewall.exe'))) {
+    throw "framewall.exe not found next to install.ps1: run it from the extracted framewall zip"
+}
 
-# The ports, from the config (default port 48389).
+# The config, and its port (default 48389).
 $configDir = Join-Path $env:APPDATA 'framewall'
 $configFile = Join-Path $configDir 'config.toml'
 if (-not (Test-Path $configFile)) {
     New-Item -ItemType Directory -Force -Path $configDir | Out-Null
-    Copy-Item (Join-Path $src 'host\config.example.toml') $configFile
-    Write-Host "framewall: wrote $configFile (edit the presets, then run 'framewall install' again)"
+    Copy-Item (Join-Path $src 'config.example.toml') $configFile
+    Write-Host "framewall: wrote $configFile"
 }
-$hostDir = Join-Path $src 'host'
-$ports = & $py -c "import sys; sys.path.insert(0, sys.argv[1]); from framewall_host import config; c = config.load(); print(','.join(map(str, c.firewall_ports('tcp'))) + ' ' + ','.join(map(str, c.firewall_ports('udp'))))" $hostDir
-if ($LASTEXITCODE -ne 0) { throw "can't read $configFile" }
-$tcp, $udp = $ports.Trim() -split ' '
+$port = 48389
+$m = Select-String -Path $configFile -Pattern '^\s*port\s*=\s*(\d+)' | Select-Object -First 1
+if ($m) { $port = [int]$m.Matches[0].Groups[1].Value }
 
 # 1. Administrator part.
 if (-not $SkipAdmin) {
     # One string, each path quoted: Start-Process joins an array without quoting.
     $adminArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $src 'admin-setup.ps1')`" " +
-                 "-DriverDir `"$(Join-Path $src 'drivers')`" -TcpPorts $tcp -UdpPorts $udp"
+                 "-DriverDir `"$(Join-Path $src 'drivers')`" -Port $port"
     if ($NoViGEm) { $adminArgs += ' -NoViGEm' }
     if ($Yes) { $adminArgs += ' -Yes' }
     $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $adminArgs -Verb RunAs -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "the administrator part failed or was cancelled (exit $($p.ExitCode))" }
 }
 
-# 2. Stop a running framewall before replacing its files.
-$installedCmd = Join-Path $InstallDir 'framewall.cmd'
-if (Test-Path $installedCmd) { & $installedCmd uninstall | Out-Null }
+# 2. Stop a running framewall before replacing its files (this version's,
+#    or the Python/Sunshine one before 0.4).
+$installedExe = Join-Path $InstallDir 'framewall.exe'
+$oldCmd = Join-Path $InstallDir 'framewall.cmd'
+if (Test-Path $installedExe) { & $installedExe uninstall | Out-Null }
+elseif (Test-Path $oldCmd) { & $oldCmd uninstall | Out-Null }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-foreach ($item in 'host', 'python', 'sunshine', 'drivers', 'licenses', 'framewall.cmd', 'uninstall.ps1', 'README.txt', 'LICENSE') {
-    $from = Join-Path $src $item
-    if (-not (Test-Path $from)) { continue }
-    $to = Join-Path $InstallDir $item
+# What earlier versions installed and this one doesn't.
+foreach ($old in 'host', 'python', 'sunshine', 'framewall.cmd') {
+    $p = Join-Path $InstallDir $old
+    if (Test-Path $p) { Remove-Item -Recurse -Force $p }
+}
+Remove-Item -Force (Join-Path ([Environment]::GetFolderPath('Programs')) 'Framewall panels.lnk') -ErrorAction SilentlyContinue
+Get-ChildItem -Path $InstallDir -Filter '*.dll' -ErrorAction SilentlyContinue | Remove-Item -Force
+foreach ($item in (Get-ChildItem -Path $src)) {
+    if ($item.Name -in 'install.ps1', 'admin-setup.ps1') { continue }
+    $to = Join-Path $InstallDir $item.Name
     if (Test-Path $to) { Remove-Item -Recurse -Force $to }
-    Copy-Item -Recurse $from $to
+    Copy-Item -Recurse $item.FullName $to
 }
 
 # `framewall` on PATH (user).
@@ -80,18 +89,8 @@ if (($userPath -split ';') -notcontains $InstallDir) {
     Write-Host "framewall: added $InstallDir to your PATH (new terminals)"
 }
 
-# Start menu: Framewall panels.
-$programs = [Environment]::GetFolderPath('Programs')
-$shell = New-Object -ComObject WScript.Shell
-$lnk = $shell.CreateShortcut((Join-Path $programs 'Framewall panels.lnk'))
-$lnk.TargetPath = Join-Path $InstallDir 'python\pythonw.exe'
-$lnk.Arguments = '"' + (Join-Path $InstallDir 'host\framewall-panels') + '"'
-$lnk.WorkingDirectory = $InstallDir
-$lnk.Description = "Resize and place framewall-vr's panels in the headset, live"
-$lnk.Save()
-
 # 3. Start it (and at every login).
-& (Join-Path $InstallDir 'framewall.cmd') install
+& $installedExe install
 if ($LASTEXITCODE -ne 0) { throw "framewall install failed" }
 # The firewall rules cover private and domain networks only.
 $public = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.NetworkCategory -eq 'Public' })
@@ -103,5 +102,6 @@ if ($public) {
     Write-Host '  Settings > Network & internet > the network > Network profile type > Private network' -ForegroundColor Yellow
 }
 Write-Host ''
-Write-Host 'Done. Pair from Moonlight on the headset, then enter the PIN in the web UI shown above.'
+Write-Host 'Done. Open framewall-vr on the headset and pick this PC: it shows a 4-digit PIN.'
+Write-Host 'Then, in a new terminal on this PC:  framewall pair <PIN>'
 if ($ownWindow) { Read-Host 'Press Enter to close' | Out-Null }

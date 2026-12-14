@@ -4,9 +4,9 @@
   (%APPDATA%\framewall) are kept unless -Purge.
 
 .DESCRIPTION
-  Stops framewall and its login entry, removes its files, PATH entry, Start
-  menu shortcut and firewall rules. With -RemoveDriver also the SudoVDA
-  device and its certificate (other programs, e.g. Apollo, may use them).
+  Stops framewall and its login entry, removes its files, PATH entry and
+  firewall rules. With -RemoveDriver also the SudoVDA device and its
+  certificate (other programs, e.g. Apollo, may use them).
 #>
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\framewall'),
@@ -14,8 +14,8 @@ param(
     [switch]$Purge
 )
 $ErrorActionPreference = 'Continue'
-$cmd = Join-Path $InstallDir 'framewall.cmd'
-if (Test-Path $cmd) { & $cmd uninstall }
+$exe = Join-Path $InstallDir 'framewall.exe'
+if (Test-Path $exe) { & $exe uninstall }
 
 $admin = @"
 Get-NetFirewallRule -Group 'framewall' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
@@ -32,7 +32,6 @@ Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher | Whe
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($admin))
 Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -ArgumentList "-NoProfile -EncodedCommand $encoded"
 
-Remove-Item -Force (Join-Path ([Environment]::GetFolderPath('Programs')) 'Framewall panels.lnk') -ErrorAction SilentlyContinue
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if ($userPath) {
     $kept = ($userPath -split ';' | Where-Object { $_ -and $_ -ne $InstallDir }) -join ';'

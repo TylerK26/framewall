@@ -1,14 +1,16 @@
-# framewall's Windows host zip: builds the patched Sunshine (sunshine/0*.patch)
-# like Sunshine's own Windows CI (MSYS2 UCRT64), then windows/package.ps1 adds
-# the host, an embedded Python, SudoVDA and ViGEmBus. The zip is uploaded as
-# the run's artifact.
+# framewall's Windows host zip: builds framewall.exe and framewallw.exe
+# (Rust, MSVC) against FFmpeg 9.1 (BtbN's win64 GPL shared build, pinned),
+# runs the Windows crate's tests, then windows/package.ps1 adds FFmpeg's
+# DLLs, SudoVDA and ViGEmBus. The zip is uploaded as the run's artifact.
 name: windows
 
 on:
   push:
     branches: [main]
-    tags: ['[0-9]*']   # release tags: 0.3.0, ...
-    paths: ['host/**', 'sunshine/**', 'windows/**', '.github/workflows/windows.yml']
+    tags: ['[0-9]*']   # release tags: 0.4.0, ...
+    paths: ['crates/**', 'Cargo.toml', 'Cargo.lock', 'windows/**', '.github/workflows/windows.yml']
+  pull_request:
+    paths: ['crates/host-windows/**', 'windows/**', '.github/workflows/windows.yml']
   workflow_dispatch:
 
 permissions:
@@ -18,137 +20,79 @@ concurrency:
   group: windows-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Keep in step with windows/package.ps1's $FfmpegPin.
+  FFMPEG_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-13-12-49/ffmpeg-n9.1-34-g0cad0744d7-win64-gpl-shared-9.1.zip
+  FFMPEG_SHA256: bb99022b930c0203071aeaf975fadc6e25439bccde2b9d9959568f609d127669
+  CARGO_TERM_COLOR: always
+
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 60
     defaults:
       run:
-        shell: msys2 {0}
+        shell: pwsh
     steps:
       - name: Checkout framewall
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Setup MSYS2
-        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c  # v2.34.0
-        with:
-          msystem: ucrt64
-          update: true
-          # Sunshine's CI list, doxygen/graphviz/nsis included although no docs
-          # or installer are built: graphviz brings libraries the static Qt
-          # links (harfbuzz, libtiff, ...), listed here too.
-          install: >-
-            git
-            mingw-w64-ucrt-x86_64-boost
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-cppwinrt
-            mingw-w64-ucrt-x86_64-curl-winssl
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-miniupnpc
-            mingw-w64-ucrt-x86_64-nlohmann-json
-            mingw-w64-ucrt-x86_64-onevpl
-            mingw-w64-ucrt-x86_64-openssl
-            mingw-w64-ucrt-x86_64-opus
-            mingw-w64-ucrt-x86_64-toolchain
-            mingw-w64-ucrt-x86_64-qt6-static
-            mingw-w64-ucrt-x86_64-MinHook
-            mingw-w64-ucrt-x86_64-doxygen
-            mingw-w64-ucrt-x86_64-graphviz
-            mingw-w64-ucrt-x86_64-nsis
-            mingw-w64-ucrt-x86_64-harfbuzz
-            mingw-w64-ucrt-x86_64-libtiff
-
-      - name: Setup NodeJS
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
-        with:
-          node-version: 'lts/*'
-
-      - name: NodeJS path
-        shell: pwsh
+      - name: Rust
         run: |
-          "NODEJS_PATH=$(Split-Path -Parent (Get-Command node).Source)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
 
-      - name: Setup Python
-        id: setup-python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      - name: FFmpeg (headers, import libraries, DLLs)
+        run: |
+          New-Item -ItemType Directory -Force -Path ffmpeg | Out-Null
+          Invoke-WebRequest -Uri $env:FFMPEG_URL -OutFile ffmpeg\ffmpeg.zip -UseBasicParsing
+          $h = (Get-FileHash -Algorithm SHA256 ffmpeg\ffmpeg.zip).Hash
+          if ($h -ne $env:FFMPEG_SHA256) { throw "FFmpeg zip: SHA-256 $h, expected $env:FFMPEG_SHA256" }
+          Expand-Archive -Path ffmpeg\ffmpeg.zip -DestinationPath ffmpeg
+          $dir = (Get-ChildItem -Path ffmpeg -Directory | Select-Object -First 1).FullName
+          "FFMPEG_DIR=$dir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # bindgen (ffmpeg-sys-next) uses the runner's LLVM.
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # The tests load FFmpeg's DLLs.
+          "$dir\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
-          python-version: '3.14'
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-cargo-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: windows-cargo-
 
-      - name: Setup uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          enable-cache: false   # uv.lock is Sunshine's, fetched later
+      - name: Clippy (Windows crate)
+        run: cargo clippy -p framewall-windows --all-targets -- -D warnings
 
-      - name: Fetch Sunshine and apply framewall's patches
-        run: |
-          set -euo pipefail
-          commit=$(sed -n 's/^SUNSHINE_COMMIT=//p' sunshine/build.sh)
-          repo=$(sed -n 's/^SUNSHINE_REPO=//p' sunshine/build.sh)
-          git init -q sunshine-src
-          cd sunshine-src
-          git remote add origin "$repo"
-          git fetch -q --depth 1 origin "$commit"
-          git checkout -q FETCH_HEAD
-          git submodule update --init --recursive --depth 1
-          git -c user.name=framewall -c user.email=framewall@localhost am --3way ../sunshine/0*.patch
-          echo "SUNSHINE_COMMIT=$commit" >> "$GITHUB_ENV"
+      - name: Test (Windows crate)
+        run: cargo test -p framewall-windows
 
-      - name: Sync Sunshine's Python tools
-        working-directory: sunshine-src
-        env:
-          MSYS2_PATH_TYPE: inherit
-          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
-        run: uv sync --locked --no-python-downloads --no-install-project
+      # The GPU passes and the software encoder on the runner's software
+      # adapter (WARP): informative, the runner has no GPU or display.
+      - name: Test GPU passes (WARP)
+        continue-on-error: true
+        run: cargo test -p framewall-windows -- --ignored --nocapture
 
-      # Like Sunshine's CI: MSYS2's own PATH plus NodeJS only (inheriting the
-      # runner's whole PATH and setup-python's Windows-style PKG_CONFIG_PATH
-      # broke pkg-config: "libtiff-4 not found").
-      - name: Build Sunshine
-        working-directory: sunshine-src
-        run: |
-          set -euo pipefail
-          unset PKG_CONFIG_PATH
-          export PATH="$PATH:$(cygpath "$NODEJS_PATH")"
-          export BRANCH=framewall COMMIT="$(git rev-parse HEAD)" BUILD_VERSION="framewall-${SUNSHINE_COMMIT:0:7}"
-          {
-            echo "libtiff-4: $(pkg-config --modversion libtiff-4 2>&1)"
-            cmake -B build -G Ninja -S . \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DBUILD_DOCS=OFF -DBUILD_TESTS=OFF -DBUILD_WERROR=OFF \
-              -DSUNSHINE_ASSETS_DIR=assets \
-              -DSUNSHINE_PUBLISHER_NAME=framewall \
-              -DSUNSHINE_PUBLISHER_WEBSITE=https://github.com/TylerK26/framewall \
-              -DSUNSHINE_PUBLISHER_ISSUE_URL=https://github.com/TylerK26/framewall/issues
-            ninja -C build
-            (cd build && cpack -G ZIP)
-          } 2>&1 | tee ../build.log
+      - name: Build
+        run: cargo build --release -p framewall
 
-      # Run logs need a GitHub login; annotations don't: put the end of a
-      # failed build there so it can be read from the API too.
-      - name: Report build errors
-        if: failure()
-        shell: bash
-        run: |
-          [ -f build.log ] || exit 0
-          msg=$(grep -E -i -B2 -A8 'error|not found' build.log | tail -c 3500 || true)
-          [ -n "$msg" ] || msg=$(tail -c 3500 build.log)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=build.log::$msg"
-
-      - name: Package framewall
-        shell: pwsh
+      - name: Package
         env:
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
           SHA: ${{ github.sha }}
-          PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: |
           $version = if ($env:REF_TYPE -eq 'tag') { $env:REF_NAME -replace '^v', '' } else { 'dev-' + $env:SHA.Substring(0, 7) }
           try {
-            ./windows/package.ps1 -SunshineZip sunshine-src/build/cpack_artifacts/Sunshine.zip `
-              -Version $version -OutDir dist -Python $env:PYTHON
+            ./windows/package.ps1 -BinDir target/release -FfmpegDir $env:FFMPEG_DIR -Version $version -OutDir dist
           } catch {
             $msg = "$_ at $($_.InvocationInfo.PositionMessage)" -replace '%', '%25' -replace "`r", '%0D' -replace "`n", '%0A'
             Write-Output "::error title=package.ps1::$msg"

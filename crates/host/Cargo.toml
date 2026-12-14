@@ -1,0 +1,45 @@
+[package]
+name = "framewall"
+description = "framewall host: stream the PC's screens plus virtual monitors to a VR headset as one wall"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "framewall"
+path = "src/main.rs"
+
+# Windows: the same program without a console window (the login autostart
+# runs `framewallw.exe serve`). Built everywhere, shipped only on Windows.
+[[bin]]
+name = "framewallw"
+path = "src/bin/framewallw.rs"
+
+[features]
+default = ["platform"]
+# The real desktops, capture/encoders, input and audio. Without it the host
+# only has its fake platform (FRAMEWALL_FAKE=1 is then implied): enough to
+# test the protocol, pairing and transport anywhere.
+platform = ["dep:framewall-linux", "dep:framewall-linux-video", "dep:framewall-windows"]
+
+[dependencies]
+framewall-proto.workspace = true
+framewall-host-api.workspace = true
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+postcard.workspace = true
+toml.workspace = true
+rand.workspace = true
+interprocess = "2.4"
+socket2 = "0.6"
+ctrlc = { version = "3.5", features = ["termination"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+framewall-linux = { workspace = true, optional = true }
+framewall-linux-video = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+framewall-windows = { workspace = true, optional = true }

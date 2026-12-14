@@ -26,18 +26,18 @@ Install
        installed.
      - optionally install ViGEmBus (the headset's controllers act as an Xbox
        controller),
-     - open framewall's ports in Windows Firewall, for private and domain
-       networks only (see "Network: set it to Private" below).
+     - open framewall's port (48389, TCP and UDP) in Windows Firewall, for
+       private and domain networks only (see "Network: set it to Private").
    Then, as you, it copies framewall to %LOCALAPPDATA%\Programs\framewall,
-   adds `framewall` to your PATH, adds "Framewall panels" to the Start menu,
-   and starts framewall (and at every login).
-3. On the headset, pair with this PC in Moonlight (add it by IP, port 48389,
-   e.g. 192.168.1.20:48389), then enter the PIN at https://localhost:48390
-   on this PC (the browser warns about the certificate: it's Sunshine's own,
-   made on this PC). framewall-vr uses Moonlight's pairing. If the headset
-   knows more than one framewall PC, it uses the first one it reaches: set
-   HOST="<this PC's name> wall" in ~/.config/framewall-vr.conf on the headset
-   to pick this one.
+   adds `framewall` to your PATH, and starts framewall (and at every login).
+3. Pair: open framewall-vr on the headset and pick this PC (it finds PCs on
+   the network by itself). The headset shows a 4-digit PIN; in a new
+   terminal on this PC, enter it:
+
+       framewall pair 1234
+
+   Pairing happens once per headset; `framewall paired` lists them and
+   `framewall forget NAME` unpairs one.
 
 
 Network: set it to Private
@@ -62,16 +62,16 @@ Symptom when it's wrong: the headset can't find or connect to the PC.
 Settings
 --------
 %APPDATA%\framewall\config.toml: the wall presets (how many virtual monitors,
-their size and refresh rate), which physical screens to include, the encoder.
-After editing, run in a new terminal:
+their size and refresh rate), which physical screens to include, the
+encoder. After editing, run:
 
-    framewall install
+    framewall restart
 
-Other commands: framewall status | apps | uninstall.
-Logs: %APPDATA%\framewall\sunshine\ (framewall.log, sunshine.log).
+Other commands: framewall status | presets | up PRESET | down | uninstall
+(framewall with no arguments lists them all).
+Log: %APPDATA%\framewall\framewall.log.
 
-"Framewall panels" (Start menu) resizes and places the panels in the headset
-live.
+The panels are placed and resized in the headset (its menu: Edit panels).
 
 
 Limitations (this version)
@@ -82,6 +82,9 @@ Limitations (this version)
   screens, show as black areas.
 - Display scaling is fine; positions are in pixels.
 - Gamepads need ViGEmBus; mouse and keyboard work without it.
+- Programs running as administrator don't take the headset's mouse and
+  keyboard while they have focus (Windows blocks input from a normal
+  program to them).
 - While a wall is up, Windows' display mode is Extend (Win+P): if Windows
   mirrors a new virtual monitor onto your screen, framewall switches to
   Extend, because a mirrored monitor can't be captured. This also extends
@@ -90,14 +93,16 @@ Limitations (this version)
 
 Troubleshooting
 ---------------
-- "virtual monitor 1 never appeared" in %APPDATA%\framewall\sunshine\framewall.log:
-  press Win+P, pick Extend, and start the stream again.
+- "virtual monitor 1 never appeared" in the log: press Win+P, pick Extend,
+  and start the stream again.
+- `framewall status` shows the encoder, the GPU and the screens.
 
 
 Update / uninstall
 ------------------
 Update: extract the new zip and run its install.ps1 (settings and pairing are
-kept).
+kept). Updating from 0.3 or older (with Sunshine and Moonlight): the old
+files are removed; pair the headset again with the new framewall-vr.
 
 Uninstall:
 

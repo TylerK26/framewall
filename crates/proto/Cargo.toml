@@ -1,0 +1,20 @@
+[package]
+name = "framewall-proto"
+description = "framewall's wire protocol: control messages, media packets, FEC, encryption, pairing, wall and foveation math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+snow = { version = "0.10", default-features = false, features = ["default-resolver", "std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+spake2 = "0.4"
+chacha20poly1305 = "0.10"
+blake2 = "0.10"
+reed-solomon-simd = "3.1"
+x25519-dalek = { version = "2", features = ["static_secrets"] }

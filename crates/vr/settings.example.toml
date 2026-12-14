@@ -1,0 +1,35 @@
+# framewall-vr settings (on the headset: ~/.config/framewall-vr/settings.toml).
+# framewall-vr creates this file the first time it runs.
+
+# ---- Panels: save this file and they move right away, no restart needed ----
+# Easier: in the headset, open the menu (both grips) and pick "Edit panels":
+# drag a panel's corners to resize it, drag a panel up or down to move the
+# wall. Your changes are saved here.
+
+size = 1.0          # every panel at once: 1 = normal, 1.5 = half again as big
+distance = 1.5      # how far away the panels are, in metres
+height = -0.1       # up (+) or down (-) from eye level, in metres
+gap = 0.03          # space between panels, in metres
+face_head = false   # true = each panel turns to face your head as you move (also in the menu)
+
+# ---- Stream: these apply the next time framewall-vr starts ----
+
+host = ""           # the PC: "192.168.1.20", "mypc.local:48389" or its name ("mypc wall"); empty = find it on the network
+preset = ""         # wall preset, e.g. "2 1920x1080 144" (list them: framewall-vr --list); empty = the one at the headset's refresh rate
+bitrate_kbps = 0    # 0 = automatic; higher keeps text sharper while scrolling
+audio = true        # false = no sound from the PC
+quit_on_exit = true # true = closing framewall-vr removes the virtual monitors on the PC
+passthrough = false # true = your room around the panels instead of a dark void (also in the menu)
+
+# Foveated streaming: a smaller stream, kept sharp where you look (eye
+# tracking; head direction without it) and a little softer elsewhere. Less
+# Wi-Fi traffic and less for the PC to encode, so big walls and 144 Hz keep
+# up. Also in the menu, from the next start.
+foveated = false
+foveated_scale = 0.7  # the stream's size per side, vs the wall (0.3-1; 0.7 = half the pixels)
+fovea = 0.5           # the sharp part's share of the stream per side (0.2-0.8)
+
+# Each panel's own size (1 = normal), by name: "Screens" is your PC's own
+# screens (the middle panel), "Virtual 1" the first virtual monitor (on the
+# left), "Virtual 2" the second (on the right), and so on.
+[panel_size]

@@ -1,32 +1,34 @@
 <#
 .SYNOPSIS
-  Build framewall's Windows zip: the host, the patched Sunshine, an embedded
-  Python with PySide6 (for the panel editor), SudoVDA and ViGEmBus.
+  Build framewall's Windows zip: framewall.exe and framewallw.exe (a release
+  build), FFmpeg's DLLs, SudoVDA and ViGEmBus.
 
 .DESCRIPTION
   Every download is pinned by SHA-256. Runs in GitHub Actions
   (.github/workflows/windows.yml) and also with pwsh on Linux.
 
 .EXAMPLE
-  pwsh windows/package.ps1 -SunshineZip build/cpack_artifacts/Sunshine.zip -Version 0.3.0
+  pwsh windows/package.ps1 -BinDir target/x86_64-pc-windows-msvc/release -FfmpegDir ffmpeg -Version 0.4.0
 #>
 param(
-    [Parameter(Mandatory)] [string]$SunshineZip,   # Sunshine.zip from `cpack -G ZIP` (patched build)
+    [Parameter(Mandatory)] [string]$BinDir,          # framewall.exe and framewallw.exe
+    [string]$FfmpegDir = '',                         # an extracted FFmpeg build (bin\*.dll); default: the pinned one
     [string]$Version = 'dev',
     [string]$OutDir = (Join-Path $PSScriptRoot 'dist'),
     [string]$Cache = (Join-Path (Join-Path $PSScriptRoot 'dist') 'cache'),
-    [string]$Python = 'python',                     # any Python 3 with pip, to fetch the PySide6 wheels
     [string]$SevenZip = '7z'
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 
-$PythonVersion = '3.14.10'
-$PySideVersion = '6.12.1'
+# The FFmpeg the host is built against (FFmpeg 9.1, GPL, shared): keep in
+# step with .github/workflows/windows.yml.
+$FfmpegPin = @{
+    File = 'ffmpeg-n9.1-34-g0cad0744d7-win64-gpl-shared-9.1.zip'
+    Url = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-13-12-49/ffmpeg-n9.1-34-g0cad0744d7-win64-gpl-shared-9.1.zip'
+    Sha = 'bb99022b930c0203071aeaf975fadc6e25439bccde2b9d9959568f609d127669'
+}
 $pins = @(
-    @{ File = "python-$PythonVersion-embed-amd64.zip"
-       Url = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
-       Sha = '90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159' },
     # SudoVDA (MIT/CC0) ships inside Apollo's installer, with nefconc (MIT) to install it.
     @{ File = 'Apollo-0.4.6.exe'
        Url = 'https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe'
@@ -54,7 +56,7 @@ New-Item -ItemType Directory -Force -Path $Cache, $OutDir | Out-Null
 # Absolute: the zip step runs from inside $OutDir.
 $OutDir = (Resolve-Path $OutDir).Path
 $Cache = (Resolve-Path $Cache).Path
-$SunshineZip = (Resolve-Path $SunshineZip).Path
+$BinDir = (Resolve-Path $BinDir).Path
 $name = "framewall-windows-$Version"
 $stage = Join-Path $OutDir $name
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
@@ -62,51 +64,32 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 $files = @{}
 foreach ($pin in $pins) { $files[$pin.File] = Get-Pinned $pin }
 
-# --- the host ---
-$hostOut = Join-Path $stage 'host'
-New-Item -ItemType Directory -Force -Path $hostOut | Out-Null
-foreach ($item in 'framewall', 'framewall-panels', 'config.example.toml', 'framewall_host') {
-    Copy-Item -Recurse (Join-Path (Join-Path $repo 'host') $item) $hostOut
+# --- framewall ---
+foreach ($exe in 'framewall.exe', 'framewallw.exe') {
+    $p = Join-Path $BinDir $exe
+    if (-not (Test-Path $p)) { throw "$exe not found in $BinDir (cargo build --release -p framewall)" }
+    Copy-Item $p $stage
 }
-Get-ChildItem -Path $hostOut -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
-foreach ($item in 'install.ps1', 'admin-setup.ps1', 'uninstall.ps1', 'framewall.cmd', 'README.txt') {
+foreach ($item in 'install.ps1', 'admin-setup.ps1', 'uninstall.ps1', 'README.txt') {
     Copy-Item (Join-Path $PSScriptRoot $item) $stage
 }
 Copy-Item (Join-Path $repo 'LICENSE') $stage
+Copy-Item (Join-Path (Join-Path (Join-Path $repo 'crates') 'host-api') 'config.example.toml') $stage
 
-# --- Sunshine (patched; cpack's zip may hold one top folder) ---
-$sun = Join-Path $stage 'sunshine'
-Expand-Archive -Path $SunshineZip -DestinationPath $sun
-$top = @(Get-ChildItem -Path $sun)
-if ($top.Count -eq 1 -and $top[0].PSIsContainer -and -not (Test-Path (Join-Path $sun 'sunshine.exe'))) {
-    Get-ChildItem -Path $top[0].FullName -Force | Move-Item -Destination $sun
-    Remove-Item $top[0].FullName
+# --- FFmpeg (libavcodec and what it needs) ---
+if (-not $FfmpegDir) {
+    $zip = Get-Pinned $FfmpegPin
+    $FfmpegDir = Join-Path $Cache 'ffmpeg'
+    if (Test-Path $FfmpegDir) { Remove-Item -Recurse -Force $FfmpegDir }
+    Expand-Archive -Path $zip -DestinationPath $FfmpegDir
+    $FfmpegDir = (Get-ChildItem -Path $FfmpegDir -Directory | Select-Object -First 1).FullName
 }
-if (-not (Test-Path (Join-Path $sun 'sunshine.exe'))) { throw "no sunshine.exe at the top of $SunshineZip" }
-# Sunshine's service/firewall helper scripts don't apply: framewall runs it.
-$p = Join-Path $sun 'scripts'
-if (Test-Path $p) { Remove-Item -Recurse -Force $p }
-
-# --- embedded Python + PySide6 (for framewall-panels) ---
-$py = Join-Path $stage 'python'
-Expand-Archive -Path $files["python-$PythonVersion-embed-amd64.zip"] -DestinationPath $py
-$pth = Get-ChildItem -Path $py -Filter 'python3*._pth' | Select-Object -First 1
-Add-Content -Path $pth.FullName -Value 'Lib\site-packages'
-$site = Join-Path (Join-Path $py 'Lib') 'site-packages'
-Invoke-Checked $Python @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-compile',
-    '--target', $site, '--platform', 'win_amd64', '--implementation', 'cp',
-    '--python-version', ($PythonVersion -replace '^(\d+\.\d+).*', '$1'), '--only-binary=:all:',
-    "PySide6-Essentials==$PySideVersion")
-# framewall-panels uses QtCore, QtGui, QtWidgets and QtNetwork only: keep
-# those (221 MB -> 54 MB; tested with the embedded Python, TLS via Schannel).
-$qt = Join-Path $site 'PySide6'
-$keepTop = '^(__init__\.py|_config\.py|_git_pyside_version\.py|py\.typed|support|plugins|pyside6\.abi3\.dll|(msvcp|vcruntime|concrt|vccorlib|vcomp|vcamp)140.*\.dll|Qt6(Core|Gui|Widgets|Network)\.dll|Qt(Core|Gui|Widgets|Network)\.pyd)$'
-Get-ChildItem -Path $qt | Where-Object { $_.Name -notmatch $keepTop } | Remove-Item -Recurse -Force
-$keepPlugins = 'platforms', 'styles', 'tls', 'imageformats', 'iconengines', 'networkinformation', 'generic'
-Get-ChildItem -Path (Join-Path $qt 'plugins') | Where-Object { $keepPlugins -notcontains $_.Name } | Remove-Item -Recurse -Force
-Get-ChildItem -Path (Join-Path $site 'shiboken6') | Where-Object { $_.Name -match '^(include|lib)$|\.(lib|pyi)$' } | Remove-Item -Recurse -Force
-$bin = Join-Path $site 'bin'
-if (Test-Path $bin) { Remove-Item -Recurse -Force $bin }
+$ffBin = Join-Path $FfmpegDir 'bin'
+foreach ($lib in 'avcodec', 'avutil', 'swresample') {
+    $dll = Get-ChildItem -Path $ffBin -Filter "$lib-*.dll" | Select-Object -First 1
+    if (-not $dll) { throw "FFmpeg: $lib-*.dll missing from $ffBin" }
+    Copy-Item $dll.FullName $stage
+}
 
 # --- drivers ---
 $drivers = Join-Path $stage 'drivers'
@@ -126,20 +109,13 @@ Copy-Item $files['ViGEmBus_1.22.0_x64_x86_arm64.exe'] $drivers
 $lic = Join-Path $stage 'licenses'
 New-Item -ItemType Directory -Force -Path $lic | Out-Null
 Copy-Item (Join-Path $PSScriptRoot 'NOTICE.txt') $lic
-Copy-Item (Join-Path $py 'LICENSE.txt') (Join-Path $lic 'Python-LICENSE.txt')
-foreach ($info in Get-ChildItem -Path $site -Directory -Filter '*.dist-info') {
-    $dest = Join-Path $lic ($info.Name -replace '-[\d.]+\.dist-info$', '')
-    New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    Copy-Item (Join-Path $info.FullName 'METADATA') $dest
-    Get-ChildItem -Path $info.FullName -Recurse -File | Where-Object { $_.Name -match '^(LICENSE|COPYING)' -or $_.Directory.Name -eq 'licenses' } |
-        Copy-Item -Destination $dest
-}
+Copy-Item (Join-Path $FfmpegDir 'LICENSE.txt') (Join-Path $lic 'FFmpeg-LICENSE.txt')
 
 # --- zip ---
-$zip = Join-Path $OutDir "$name.zip"
-if (Test-Path $zip) { Remove-Item $zip }
+$zipOut = Join-Path $OutDir "$name.zip"
+if (Test-Path $zipOut) { Remove-Item $zipOut }
 Push-Location $OutDir
-try { Invoke-Checked $SevenZip @('a', '-tzip', '-mx=7', $zip, $name) | Out-Null } finally { Pop-Location }
-$hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
-Set-Content -Path "$zip.sha256" -Value "$hash  $name.zip"
-Write-Host "built $zip ($([math]::Round((Get-Item $zip).Length / 1MB)) MiB, sha256 $hash)"
+try { Invoke-Checked $SevenZip @('a', '-tzip', '-mx=7', $zipOut, $name) | Out-Null } finally { Pop-Location }
+$hash = (Get-FileHash -Algorithm SHA256 $zipOut).Hash.ToLower()
+Set-Content -Path "$zipOut.sha256" -Value "$hash  $name.zip"
+Write-Host "built $zipOut ($([math]::Round((Get-Item $zipOut).Length / 1MB)) MiB, sha256 $hash)"
