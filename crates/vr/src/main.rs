@@ -1,8 +1,9 @@
 //! framewall-vr: the framewall monitor wall in VR, each monitor its own
 //! curved panel around you.
 //!
-//! A native OpenXR app for the Steam Frame. It finds the framewall host on
-//! the PC (the HOST setting, or discovery), pairs with it once (a PIN shown
+//! A native OpenXR app for the Steam Frame. It asks which computer to
+//! stream from (the hosts answering on the network; or the HOST setting
+//! skips the question), pairs with it once (a PIN shown
 //! in the headset, typed on the PC as `framewall pair PIN`), decodes the one
 //! wall stream on the headset's hardware decoder and shows each panel of the
 //! wall as an OpenXR cylinder layer, over a dark void (or the room). The
@@ -18,6 +19,9 @@
 //!   framewall-vr --quit              close the wall on the host
 //!
 //!   options: --host ADDR[:PORT]  --seconds N  --no-audio  --passthrough
+//!
+//! Testing over ssh: FRAMEWALL_VR_STEPS="3 pick=desk wall; 20 switch; 30 quit"
+//! does those menu actions at those times (seconds from start).
 //!
 //! Settings: ~/.config/framewall-vr/settings.toml (settings.rs), created on
 //! the first run. Panel placement applies as soon as the file is saved, or
@@ -54,7 +58,7 @@ use framewall_proto::fovea::{FoveaParams, FoveaPlan};
 use framewall_proto::input::InputEvent;
 use framewall_proto::media::MediaKeys;
 use framewall_proto::msg::{ClientMsg, ClientStats, HostMsg, StartRequest, Started};
-use framewall_proto::wall::{Panel, Preset, Rect};
+use framewall_proto::wall::{Panel, PanelKind, Preset, Rect};
 use framewall_proto::Identity;
 use openxr as oxr;
 
@@ -66,10 +70,10 @@ use crate::edit::{
 };
 use crate::hosts::Hosts;
 use crate::keyboard::Keyboard;
-use crate::layout::{place_panels, sorted_panels, PanelPose};
+use crate::layout::{place_panels, split_screens, PanelPose};
 use crate::math::{cylinder_poses, Pose, Quad, Quat, V3};
-use crate::menu::{Action, Menu, MenuState, Page};
-use crate::net::{Conn, Media, NetState, Progress, Status};
+use crate::menu::{Action, HostRow, Menu, MenuState, Page, MAX_HOSTS};
+use crate::net::{Browser, Conn, Media, NetState, Progress, Seen, Status};
 use crate::pointer::{Frame, Pointer};
 use crate::settings::{Key, Settings};
 use crate::video::Decoder;
@@ -240,18 +244,47 @@ struct Connected {
     sock: UdpSocket,
 }
 
+/// The host to connect to.
+#[derive(Clone, Debug)]
+enum Target {
+    /// The settings' `host` (or --host): an address or a name.
+    Named(String),
+    /// Picked in the headset: its address and name.
+    Picked(SocketAddr, String),
+}
+
+impl Target {
+    fn name(&self) -> &str {
+        match self {
+            Target::Named(n) | Target::Picked(_, n) => n,
+        }
+    }
+}
+
 fn connect_and_start(
-    want: String,
+    target: Target,
     id: Identity,
     mut req: StartRequest,
     progress: Arc<Progress>,
 ) -> Result<Connected> {
     let hosts_path = hosts_path();
-    progress.set(Status::Searching);
     let hosts = Hosts::load(&hosts_path);
-    let addr = net::find_host(&want, &hosts)?;
-    progress.set(Status::Connecting(addr.to_string()));
+    let addr = match &target {
+        Target::Named(want) => {
+            progress.set(Status::Searching);
+            let a = net::find_host(want, &hosts)?;
+            progress.set(Status::Connecting(a.to_string()));
+            a
+        }
+        Target::Picked(a, name) => {
+            progress.set(Status::Connecting(name.clone()));
+            *a
+        }
+    };
     let mut conn = net::connect(addr, &id, &hosts, Some(&progress))?;
+    if progress.abort.load(Relaxed) {
+        bail!("cancelled");
+    }
     if !conn.trusted || !conn.welcome.paired {
         net::pair(&mut conn, &hosts_path, &progress)?;
     }
@@ -394,6 +427,117 @@ fn ray_quad(a: V3, b: V3, head: V3) -> Option<(Pose, f32)> {
         },
         len,
     ))
+}
+
+// ---- scripted menu actions (testing over ssh) -------------------------------------------
+
+/// FRAMEWALL_VR_STEPS: menu actions at set times, for testing without
+/// the controllers, e.g. "3 pick=desk wall; 20 switch; 25 pick=laptop wall;
+/// 40 quit" (seconds since start).
+#[derive(Clone, Debug, PartialEq)]
+enum Step {
+    Pick(String),
+    Do(Action),
+}
+
+#[derive(Default)]
+struct Steps(std::collections::VecDeque<(u64, Step)>);
+
+impl Steps {
+    fn from_env() -> Steps {
+        let text = std::env::var("FRAMEWALL_VR_STEPS").unwrap_or_default();
+        let steps = Steps::parse(&text);
+        if !steps.0.is_empty() {
+            fwlog!("steps: {} scripted menu actions", steps.0.len());
+        }
+        steps
+    }
+
+    fn parse(text: &str) -> Steps {
+        let mut v = std::collections::VecDeque::new();
+        for part in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+            let Some((secs, what)) = part.split_once(' ') else {
+                continue;
+            };
+            let Ok(secs) = secs.parse::<f64>() else {
+                continue;
+            };
+            let what = what.trim();
+            let step = if let Some(name) = what.strip_prefix("pick=") {
+                Step::Pick(name.trim().to_string())
+            } else {
+                match what {
+                    "switch" => Step::Do(Action::SwitchHost),
+                    "quit" => Step::Do(Action::Quit),
+                    _ => {
+                        fwlog!("steps: don't know {what:?}");
+                        continue;
+                    }
+                }
+            };
+            v.push_back(((secs * 1000.0) as u64, step));
+        }
+        Steps(v)
+    }
+
+    /// The next step, once its time (ms since start) has come.
+    fn due(&mut self, ms: u64) -> Option<Step> {
+        if self.0.front().is_some_and(|(at, _)| *at <= ms) {
+            return self.0.pop_front().map(|(_, s)| s);
+        }
+        None
+    }
+}
+
+// ---- the computer picker -----------------------------------------------------------------
+
+/// The picker's rows for the hosts found (in the order found).
+fn host_rows(found: &[Seen]) -> Vec<HostRow> {
+    let latest = found
+        .iter()
+        .filter(|h| h.paired)
+        .map(|h| h.last_used)
+        .max()
+        .unwrap_or(0);
+    found
+        .iter()
+        .take(MAX_HOSTS)
+        .map(|h| {
+            let what = if !h.compatible() {
+                "needs updating"
+            } else if h.paired && h.last_used > 0 && h.last_used == latest {
+                "paired, last used"
+            } else if h.paired {
+                "paired"
+            } else {
+                "new: pairs with a PIN"
+            };
+            HostRow {
+                name: h.name.clone(),
+                detail: format!("{}, {what}", h.addr.ip()),
+                enabled: h.compatible(),
+            }
+        })
+        .collect()
+}
+
+/// The line above the picker's rows.
+fn picker_note(found: &[Seen], searching: Duration, error: Option<&str>) -> String {
+    if let Some(e) = error {
+        return e.to_string();
+    }
+    match found.len() {
+        0 if searching < Duration::from_secs(4) => {
+            "Looking for computers running framewall...".into()
+        }
+        0 => "No computer found yet. Is framewall running on the PC, on the same network as the \
+              headset? (Or set host in the headset's settings.)"
+            .into(),
+        n if n > MAX_HOSTS => {
+            format!("{n} computers answer; the first {MAX_HOSTS} are shown. Point at one and pull the trigger.")
+        }
+        _ => "Point at a computer and pull the trigger.".into(),
+    }
 }
 
 // ---- the notice (connecting, pairing, errors) ------------------------------------------
@@ -553,7 +697,7 @@ impl Stream {
             v.encoder,
             if v.fovea.is_some() { ", foveated" } else { "" }
         );
-        let panels = sorted_panels(&started.wall.panels);
+        let panels = split_screens(&started.wall);
         for (i, p) in panels.iter().enumerate() {
             fwlog!(
                 "panel {i} \"{}\": {}x{}+{}+{}",
@@ -699,7 +843,19 @@ fn place(s: &Settings, stream: Option<&Stream>) -> (Vec<PanelPose>, Vec<f32>) {
     let Some(st) = stream else {
         return (Vec::new(), Vec::new());
     };
-    let scales: Vec<f32> = st.panels.iter().map(|p| s.panel_scale(&p.name)).collect();
+    // A physical screen without a size of its own takes "Screens" (the
+    // size the screens had as one panel).
+    let scales: Vec<f32> = st
+        .panels
+        .iter()
+        .map(|p| {
+            if p.kind == PanelKind::Screens && !s.panel_size.contains_key(&p.name) {
+                s.panel_scale("Screens")
+            } else {
+                s.panel_scale(&p.name)
+            }
+        })
+        .collect();
     (
         place_panels(
             st.started.wall.width as i32,
@@ -814,18 +970,37 @@ fn run() -> Result<i32> {
         max_datagram: MAX_DATAGRAM,
         media_port: 0,
     };
-    let progress = Arc::new(Progress::default());
-    let (ctx, crx) = mpsc::channel();
-    {
-        let (want, progress) = (s.host.clone(), progress.clone());
+    // Connecting runs on a thread of its own, one per attempt.
+    let start_connect = |target: Target| -> (Receiver<Result<Connected>>, Arc<Progress>) {
+        let progress = Arc::new(Progress::default());
+        let (ctx, crx) = mpsc::channel();
+        let (id, req, p) = (id.clone(), req.clone(), progress.clone());
+        fwlog!("host: connecting to {}", target.name());
         std::thread::Builder::new()
             .name("connect".into())
             .spawn(move || {
-                let _ = ctx.send(connect_and_start(want, id, req, progress));
+                let _ = ctx.send(connect_and_start(target, id, req, p));
             })
             .expect("spawning the connect thread");
+        (crx, progress)
+    };
+    // With no host in the settings, the headset asks which computer: the
+    // picker (the menu's hosts page) lists the hosts answering.
+    let mut ask = s.host.is_empty();
+    let mut progress = Arc::new(Progress::default());
+    let mut connecting: Option<Receiver<Result<Connected>>> = None;
+    let mut target: Option<Target> = None;
+    let mut browser: Option<Browser> = None;
+    // The picker's rows as last shown, and the line above them.
+    let mut picker_hosts: Vec<Seen> = Vec::new();
+    let mut picker_error: Option<String> = None;
+    if ask {
+        browser = Some(Browser::start(hosts_path()));
+    } else {
+        let t = Target::Named(s.host.clone());
+        let (rx, p) = start_connect(t.clone());
+        (connecting, progress, target) = (Some(rx), p, Some(t));
     }
-    let mut connecting = Some(crx);
     let mut stream: Option<Stream> = None;
     let mut failure: Option<(&str, String, Instant)> = None; // title, why, since
     let mut exit_code = 0;
@@ -852,6 +1027,7 @@ fn run() -> Result<i32> {
     let mut stats = FrameStats::default();
     let mut exit_requested = false;
     let t0 = now_ms();
+    let mut steps = Steps::from_env();
 
     let save = |s: &Settings, keys: &[Key], mtime: &mut Option<SystemTime>| {
         match settings::save(&settings_path, s, keys) {
@@ -877,6 +1053,7 @@ fn run() -> Result<i32> {
             match rx.try_recv() {
                 Ok(Ok(c)) => {
                     connecting = None;
+                    exit_code = 0;
                     // Connected: quitting now ends the stream with Stop
                     // (Stream::stop), not by cutting the connection.
                     progress.conn.lock().unwrap().take();
@@ -926,6 +1103,21 @@ fn run() -> Result<i32> {
                     };
                     failure = Some(("Stream ended", reason, Instant::now()));
                 }
+            }
+        }
+        // Asking: a failure goes back to the picker, which says what
+        // happened (with a host from the settings, it's shown, then the
+        // app quits).
+        if ask && !exit_requested {
+            if let Some((title, why, _)) = failure.take() {
+                let name = target.as_ref().map_or("", |t| t.name());
+                picker_error = Some(format!("{title} ({name}): {why}"));
+                if let Some(st) = stream.take() {
+                    st.stop(!s.quit_on_exit);
+                }
+                (poses, scales) = place(&s, None);
+                notice_quad = None;
+                browser = Some(Browser::start(hosts_path()));
             }
         }
 
@@ -1014,6 +1206,14 @@ fn run() -> Result<i32> {
                 last_info = 0;
             }
         }
+        // While asking, the picker stays open (the grips bring it back in
+        // front of you).
+        if browser.is_some() && (!menu.is_open() || menu.page() != Page::Hosts) {
+            menu.open(Page::Hosts, &head);
+            editor.active = false;
+            editor.drag = None;
+            last_info = 0;
+        }
         if let Some(a) = &actions {
             for h in &out.haptics {
                 a.haptic(&xr, *h);
@@ -1058,7 +1258,23 @@ fn run() -> Result<i32> {
 
         // The menu's actions.
         menu.tick(now);
-        if let Some(act) = menu.take_action() {
+        let scripted = steps.due(now - t0).and_then(|step| match step {
+            Step::Pick(name) => {
+                let i = picker_hosts
+                    .iter()
+                    .position(|h| h.name.eq_ignore_ascii_case(&name));
+                fwlog!(
+                    "steps: pick {name:?}{}",
+                    if i.is_some() { "" } else { ": not in the list" }
+                );
+                i.map(Action::Pick)
+            }
+            Step::Do(a) => {
+                fwlog!("steps: {a:?}");
+                Some(a)
+            }
+        });
+        if let Some(act) = menu.take_action().or(scripted) {
             let mut replace = false;
             match act {
                 Action::TogglePassthrough => {
@@ -1130,6 +1346,39 @@ fn run() -> Result<i32> {
                     editor.active = false;
                     editor.drag = None;
                     menu.close();
+                }
+                Action::Pick(i) => {
+                    if let Some(h) = picker_hosts.get(i).cloned() {
+                        browser = None;
+                        picker_error = None;
+                        menu.close();
+                        let t = Target::Picked(h.addr, h.name.clone());
+                        let (rx, p) = start_connect(t.clone());
+                        (connecting, progress, target) = (Some(rx), p, Some(t));
+                    }
+                }
+                Action::SwitchHost => {
+                    fwlog!("menu: switch computer");
+                    menu.close();
+                    editor.active = false;
+                    editor.drag = None;
+                    progress.cancel();
+                    connecting = None;
+                    failure = None;
+                    if let Some(st) = stream.take() {
+                        for e in pointer.release_all(&mut keyboard).events {
+                            st.input(e);
+                        }
+                        for (code, down) in keyboard.take_events() {
+                            st.input(InputEvent::Key { code, down });
+                        }
+                        st.stop(!s.quit_on_exit);
+                    }
+                    notice_quad = None;
+                    replace = true;
+                    ask = true;
+                    picker_error = None;
+                    browser = Some(Browser::start(hosts_path()));
                 }
             }
             if !unsaved.is_empty() {
@@ -1257,7 +1506,20 @@ fn run() -> Result<i32> {
             } else {
                 info.push("Not connected yet".into());
             }
+            let (hosts, hosts_note) = match &browser {
+                Some(b) => {
+                    picker_hosts = b.hosts();
+                    (
+                        host_rows(&picker_hosts),
+                        picker_note(&picker_hosts, b.searching_for(), picker_error.as_deref()),
+                    )
+                }
+                None => (Vec::new(), String::new()),
+            };
             menu.set_state(MenuState {
+                hosts,
+                hosts_note,
+                hosts_error: picker_error.is_some(),
                 passthrough,
                 face_head: s.place.face_head,
                 keyboard: keyboard.is_open(),
@@ -1459,6 +1721,67 @@ mod tests {
         assert!((y - v3(0.0, 0.0, -1.0)).len() < 1e-4);
         assert!(z.y > 0.9);
         assert!(ray_quad(V3::default(), v3(0.0, 0.0, 0.001), V3::default()).is_none());
+    }
+
+    fn seen(name: &str, paired: bool, last_used: u64, version: u32) -> Seen {
+        let mut list = Vec::new();
+        let mut hosts = Hosts::default();
+        let key = [name.len() as u8; 32];
+        if paired {
+            hosts.pin(crate::hosts::PinnedHost {
+                name: name.into(),
+                address: "10.0.0.7".into(),
+                port: 48389,
+                public_key: key,
+                last_used,
+            });
+        }
+        net::merge_for_test(
+            &mut list,
+            name,
+            "10.0.0.7:48389".parse().unwrap(),
+            key,
+            version,
+            &hosts,
+        );
+        list.remove(0)
+    }
+
+    #[test]
+    fn steps_parse_and_come_due() {
+        let mut st = Steps::parse("3 pick=Desk Wall; 20.5 switch;bad; 9x quit; 40 quit");
+        assert_eq!(st.due(2999), None);
+        assert_eq!(st.due(3000), Some(Step::Pick("Desk Wall".into())));
+        assert_eq!(st.due(20_000), None);
+        assert_eq!(st.due(20_500), Some(Step::Do(Action::SwitchHost)));
+        assert_eq!(st.due(99_000), Some(Step::Do(Action::Quit)));
+        assert_eq!(st.due(99_000), None);
+    }
+
+    #[test]
+    fn picker_rows_and_note() {
+        let v = framewall_proto::PROTOCOL_VERSION;
+        let found = vec![
+            seen("desk wall", true, 200, v),
+            seen("laptop", true, 100, v),
+            seen("new pc wall", false, 0, v),
+            seen("older", false, 0, v + 1),
+        ];
+        let rows = host_rows(&found);
+        assert_eq!(rows[0].detail, "10.0.0.7, paired, last used");
+        assert_eq!(rows[1].detail, "10.0.0.7, paired");
+        assert_eq!(rows[2].detail, "10.0.0.7, new: pairs with a PIN");
+        assert!(rows[..3].iter().all(|r| r.enabled) && !rows[3].enabled);
+        assert!(picker_note(&[], Duration::from_secs(1), None).starts_with("Looking"));
+        assert!(picker_note(&[], Duration::from_secs(9), None).starts_with("No computer found"));
+        assert!(picker_note(&found, Duration::from_secs(1), None).starts_with("Point at"));
+        assert_eq!(
+            picker_note(&found, Duration::from_secs(1), Some("Can't stream (x): no")),
+            "Can't stream (x): no"
+        );
+        let many: Vec<Seen> = (0..MAX_HOSTS + 2).map(|_| found[2].clone()).collect();
+        assert_eq!(host_rows(&many).len(), MAX_HOSTS);
+        assert!(picker_note(&many, Duration::from_secs(1), None).starts_with("8 computers answer"));
     }
 
     #[test]

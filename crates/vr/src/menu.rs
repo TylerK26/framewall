@@ -8,18 +8,27 @@
 //!
 //! "Edit panels" switches it to the editing page (see edit.rs), which stays
 //! open while you edit: Gap -/+ · All panels -/+ · Reset sizes · Done.
+//!
+//! The hosts page is the computer picker: it opens at start (unless the
+//! settings name a host) and from "Switch computer", and lists the
+//! framewall hosts answering on the network.
 
 use crate::canvas::{self, grey, rgb8, Canvas};
 use crate::math::{Pose, Quad, Quat, V3};
 
 pub const W: i32 = 640;
-pub const H: i32 = 900; // the main page; the edit page uses the top part
+pub const H: i32 = 980; // the main and hosts pages; the edit page uses the top part
 const EDIT_H: i32 = 480;
 const WIDTH_M: f32 = 0.44;
 const DISTANCE: f32 = 0.65; // m in front of the head
 const DROP: f32 = 0.12; // m below eye level
 const EDIT_DROP: f32 = 0.3; // the edit page sits lower, out of the way
 const QUIT_ARM_MS: u64 = 3000; // the second pull must come within this
+/// The hosts page: rows for this many hosts, under the note.
+pub const MAX_HOSTS: usize = 6;
+const HOSTS_Y0: i32 = 190;
+const HOST_ROW_H: i32 = 84;
+const HOST_STEP: i32 = 96;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -37,12 +46,27 @@ pub enum Action {
     GapMore,
     ResetSizes,
     Done,
+    /// Back to the computer picker.
+    SwitchHost,
+    /// The picker's row `n`.
+    Pick(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Main,
     Edit,
+    Hosts,
+}
+
+/// A row of the computer picker.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostRow {
+    pub name: String,
+    /// The second line: address, paired or not.
+    pub detail: String,
+    /// It can be picked (not: another protocol version).
+    pub enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +90,11 @@ pub struct MenuState {
     pub foveated: bool,
     pub foveated_now: bool,
     pub info: Vec<String>,
+    /// The picker: its rows, and the line above them (what's happening, or
+    /// why the last connection failed, with `error`).
+    pub hosts: Vec<HostRow>,
+    pub hosts_note: String,
+    pub hosts_error: bool,
 }
 
 pub struct Menu {
@@ -79,7 +108,7 @@ pub struct Menu {
     pub quad: Quad,
 }
 
-fn buttons(page: Page) -> Vec<Button> {
+fn buttons(page: Page, hosts: usize) -> Vec<Button> {
     let (x0, w, h, step) = (24, W - 48, 64, 76);
     let row = |y: i32, action| Button {
         x: x0,
@@ -124,6 +153,7 @@ fn buttons(page: Page) -> Vec<Button> {
             for a in [
                 Action::EditPanels,
                 Action::ToggleFoveated,
+                Action::SwitchHost,
                 Action::Quit,
                 Action::Close,
             ] {
@@ -142,8 +172,31 @@ fn buttons(page: Page) -> Vec<Button> {
                 y += step;
             }
         }
+        Page::Hosts => {
+            for i in 0..hosts.min(MAX_HOSTS) {
+                v.push(Button {
+                    x: x0,
+                    y: HOSTS_Y0 + i as i32 * HOST_STEP,
+                    w,
+                    h: HOST_ROW_H,
+                    action: Action::Pick(i),
+                });
+            }
+            v.push(row(H - 24 - h, Action::Quit));
+        }
     }
     v
+}
+
+/// `s` cut to `max_w` pixels at `scale`, ending in "..." when cut.
+fn clip(s: &str, scale: i32, max_w: i32) -> String {
+    let max = (max_w / (8 * scale)).max(3) as usize;
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max - 3).collect();
+    out.push_str("...");
+    out
 }
 
 impl Default for Menu {
@@ -171,16 +224,24 @@ impl Menu {
 
     pub fn page_height(&self) -> i32 {
         match self.page {
-            Page::Main => H,
+            Page::Main | Page::Hosts => H,
             Page::Edit => EDIT_H,
         }
+    }
+
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    fn buttons(&self) -> Vec<Button> {
+        buttons(self.page, self.state.hosts.len())
     }
 
     /// Opens `page` in front of the head, turned to face it.
     pub fn open(&mut self, page: Page, head: &Pose) {
         self.page = page;
         let (drop, h) = match page {
-            Page::Main => (DROP, H),
+            Page::Main | Page::Hosts => (DROP, H),
             Page::Edit => (EDIT_DROP, EDIT_H),
         };
         self.quad = Quad::in_front(head, DISTANCE, drop, WIDTH_M, WIDTH_M * h as f32 / W as f32);
@@ -216,7 +277,7 @@ impl Menu {
 
     fn button_at(&self, u: f32, v: f32) -> Option<usize> {
         let (x, y) = (u * W as f32, v * self.page_height() as f32);
-        buttons(self.page).iter().position(|b| {
+        self.buttons().iter().position(|b| {
             x >= b.x as f32 && x < (b.x + b.w) as f32 && y >= b.y as f32 && y < (b.y + b.h) as f32
         })
     }
@@ -235,7 +296,12 @@ impl Menu {
         let Some(b) = self.button_at(u, v) else {
             return;
         };
-        let a = buttons(self.page)[b].action;
+        let a = self.buttons()[b].action;
+        if let Action::Pick(i) = a {
+            if !self.state.hosts.get(i).is_some_and(|h| h.enabled) {
+                return;
+            }
+        }
         if a == Action::Quit && !self.quit_armed(now_ms) {
             self.quit_armed_ms = Some(now_ms); // first pull: ask again
             self.dirty = true;
@@ -279,6 +345,7 @@ impl Menu {
         let title = match self.page {
             Page::Main => "framewall",
             Page::Edit => "Edit panels",
+            Page::Hosts => "Pick a computer",
         };
         c.text(title, 24, 28, 4, grey(235));
         if self.page == Page::Edit {
@@ -291,9 +358,50 @@ impl Menu {
                 c.text(h, 28, 84 + i as i32 * 22, 2, grey(185));
             }
         }
+        if self.page == Page::Hosts {
+            // Up to 4 lines between the title and the first row.
+            let colour = if s.hosts_error {
+                rgb8(240, 160, 140)
+            } else {
+                grey(185)
+            };
+            let lines = canvas::wrap(&s.hosts_note, 2, W - 56);
+            let n = lines.len();
+            for (i, line) in lines.into_iter().take(4).enumerate() {
+                let line = if i == 3 && n > 4 {
+                    clip(&format!("{line} ..."), 2, W - 56)
+                } else {
+                    line
+                };
+                c.text(&line, 28, 84 + i as i32 * 22, 2, colour);
+            }
+        }
         let armed = self.quit_armed(now_ms);
-        let bs = buttons(self.page);
+        let bs = self.buttons();
         for (i, b) in bs.iter().enumerate() {
+            if let Action::Pick(n) = b.action {
+                let row = s.hosts.get(n).cloned().unwrap_or_default();
+                let base: u8 = if Some(i) == self.hovered && row.enabled {
+                    70
+                } else {
+                    44
+                };
+                c.fill(b.x, b.y, b.w, b.h, rgb8(base, base + 3, base + 10));
+                let (name, detail) = if row.enabled {
+                    (grey(240), grey(175))
+                } else {
+                    (grey(130), grey(120))
+                };
+                c.text(&clip(&row.name, 3, b.w - 40), b.x + 20, b.y + 14, 3, name);
+                c.text(
+                    &clip(&row.detail, 2, b.w - 40),
+                    b.x + 20,
+                    b.y + 52,
+                    2,
+                    detail,
+                );
+                continue;
+            }
             let base: u8 = if Some(i) == self.hovered { 70 } else { 44 };
             let col = if b.action == Action::Quit {
                 rgb8(base + if armed { 70 } else { 30 }, base - 10, base - 10)
@@ -329,6 +437,8 @@ impl Menu {
                 Action::Close => "Close menu".into(),
                 Action::ResetSizes => "Reset sizes".into(),
                 Action::Done => "Done".into(),
+                Action::SwitchHost => "Switch computer".into(),
+                Action::Pick(_) => String::new(),
             };
             c.text_centred(&label, b.x, b.w, ty, 3, grey(235));
             // The value between - and +.
@@ -357,8 +467,11 @@ mod tests {
     use super::*;
 
     fn centre(page: Page, a: Action) -> (f32, f32) {
-        let b = buttons(page).into_iter().find(|b| b.action == a).unwrap();
-        let h = if page == Page::Main { H } else { EDIT_H };
+        let b = buttons(page, MAX_HOSTS)
+            .into_iter()
+            .find(|b| b.action == a)
+            .unwrap();
+        let h = if page == Page::Edit { EDIT_H } else { H };
         (
             (b.x + b.w / 2) as f32 / W as f32,
             (b.y + b.h / 2) as f32 / h as f32,
@@ -367,10 +480,14 @@ mod tests {
 
     #[test]
     fn buttons_fit_and_hit() {
-        for (page, h) in [(Page::Main, H), (Page::Edit, EDIT_H)] {
+        for (page, h) in [(Page::Main, H), (Page::Edit, EDIT_H), (Page::Hosts, H)] {
             let mut m = Menu::new();
+            m.set_state(MenuState {
+                hosts: vec![host("pc", true); MAX_HOSTS],
+                ..Default::default()
+            });
             m.open(page, &Pose::default());
-            for b in buttons(page) {
+            for b in buttons(page, MAX_HOSTS) {
                 assert!(b.y + b.h <= h - 10, "{:?} below the page", b.action);
                 let (u, v) = centre(page, b.action);
                 m.click(u, v, 0);
@@ -382,8 +499,48 @@ mod tests {
             assert_eq!(m.take_action(), None);
         }
         // The main page's info lines fit under the last row.
-        let last = buttons(Page::Main).last().copied().unwrap();
+        let last = buttons(Page::Main, 0).last().copied().unwrap();
         assert!(last.y + last.h + 22 + 5 * 22 <= H);
+        // The hosts page: rows under the note, above Quit.
+        let hb = buttons(Page::Hosts, MAX_HOSTS);
+        assert!(hb[0].y >= 84 + 4 * 22);
+        assert!(hb[MAX_HOSTS - 1].y + hb[MAX_HOSTS - 1].h < hb[MAX_HOSTS].y);
+    }
+
+    fn host(name: &str, enabled: bool) -> HostRow {
+        HostRow {
+            name: name.into(),
+            detail: "10.0.0.2, paired".into(),
+            enabled,
+        }
+    }
+
+    #[test]
+    fn picker_rows_follow_the_hosts() {
+        let mut m = Menu::new();
+        m.set_state(MenuState {
+            hosts: vec![host("desk wall", true), host("old pc", false)],
+            hosts_note: "2 computers".into(),
+            ..Default::default()
+        });
+        m.open(Page::Hosts, &Pose::default());
+        // Two rows and Quit.
+        assert_eq!(m.buttons().len(), 3);
+        let (u, v) = centre(Page::Hosts, Action::Pick(0));
+        m.click(u, v, 0);
+        assert_eq!(m.take_action(), Some(Action::Pick(0)));
+        // Another protocol version: can't be picked.
+        let (u, v) = centre(Page::Hosts, Action::Pick(1));
+        m.click(u, v, 0);
+        assert_eq!(m.take_action(), None);
+        // A row that isn't there.
+        let (u, v) = centre(Page::Hosts, Action::Pick(4));
+        m.click(u, v, 0);
+        assert_eq!(m.take_action(), None);
+        let mut c = Canvas::new(W, H);
+        m.draw(&mut c, 0);
+        assert_eq!(clip("a long computer name", 1, 80), "a long ...");
+        assert_eq!(clip("short", 1, 80), "short");
     }
 
     #[test]

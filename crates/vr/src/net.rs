@@ -98,6 +98,163 @@ fn pinned_addr(h: &PinnedHost) -> Option<SocketAddr> {
     resolve(&format!("{}:{}", h.address, h.port))
 }
 
+// ---- the host picker's search ---------------------------------------------------------
+
+/// A host answering on the network, as the picker lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seen {
+    pub name: String,
+    pub addr: SocketAddr,
+    pub key: [u8; 32],
+    /// Its protocol version (another one can't stream with this app).
+    pub version: u32,
+    /// Paired before: connects without a PIN.
+    pub paired: bool,
+    /// When it was last streamed from (Unix time; 0: never).
+    pub last_used: u64,
+    last_seen: Instant,
+}
+
+impl Seen {
+    pub fn compatible(&self) -> bool {
+        self.version == PROTOCOL_VERSION
+    }
+}
+
+/// How long a host stays listed after its last answer.
+const FORGET_AFTER: Duration = Duration::from_secs(6);
+
+/// Folds a search's answers into the list: new hosts added, known ones
+/// refreshed, silent ones dropped after a while. Paired hosts come first,
+/// the latest used at the top, then the others by name.
+fn merge(list: &mut Vec<Seen>, found: &[Found], hosts: &Hosts, now: Instant) {
+    for f in found {
+        let pinned = hosts.find_key(&f.announce.public_key);
+        let seen = Seen {
+            name: f.announce.name.clone(),
+            addr: f.addr,
+            key: f.announce.public_key,
+            version: f.announce.version,
+            paired: pinned.is_some(),
+            last_used: pinned.map_or(0, |h| h.last_used),
+            last_seen: now,
+        };
+        match list.iter_mut().find(|s| s.key == seen.key) {
+            Some(s) => *s = seen,
+            None => list.push(seen),
+        }
+    }
+    list.retain(|s| now.saturating_duration_since(s.last_seen) < FORGET_AFTER);
+    list.sort_by(|a, b| {
+        b.paired
+            .cmp(&a.paired)
+            .then(b.last_used.cmp(&a.last_used))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then(a.addr.cmp(&b.addr))
+    });
+}
+
+/// For other modules' tests: a Seen as the search would make it.
+#[cfg(test)]
+pub fn merge_for_test(
+    list: &mut Vec<Seen>,
+    name: &str,
+    addr: SocketAddr,
+    key: [u8; 32],
+    version: u32,
+    hosts: &Hosts,
+) {
+    let announce = framewall_proto::discovery::Announce {
+        name: name.into(),
+        port: addr.port(),
+        public_key: key,
+        version,
+    };
+    merge(list, &[Found { addr, announce }], hosts, Instant::now());
+}
+
+/// Looks for hosts on the network, over and over, on its own thread, until
+/// dropped: the picker shows what it finds.
+pub struct Browser {
+    list: Arc<Mutex<Vec<Seen>>>,
+    stop: Arc<AtomicBool>,
+    started: Instant,
+}
+
+impl Browser {
+    /// `hosts_path`: the paired hosts (read each round: pairing changes it).
+    pub fn start(hosts_path: std::path::PathBuf) -> Browser {
+        let list = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (l, st) = (list.clone(), stop.clone());
+        let spawned = std::thread::Builder::new()
+            .name("browse".into())
+            .spawn(move || {
+                let mut logged: Vec<[u8; 32]> = Vec::new();
+                while !st.load(Relaxed) {
+                    let hosts = Hosts::load(&hosts_path);
+                    // The paired hosts' last addresses too: they may be on
+                    // another subnet, out of the broadcast's reach.
+                    let extra: Vec<SocketAddr> = hosts
+                        .by_recent()
+                        .into_iter()
+                        .filter_map(pinned_addr)
+                        .collect();
+                    let found = match discover(DEFAULT_PORT, Duration::from_millis(900), &extra) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            fwlog!("discovery: {e}");
+                            std::thread::sleep(Duration::from_secs(1));
+                            Vec::new()
+                        }
+                    };
+                    for f in &found {
+                        if !logged.contains(&f.announce.public_key) {
+                            logged.push(f.announce.public_key);
+                            fwlog!(
+                                "discovery: \"{}\" at {} (key {}){}",
+                                f.announce.name,
+                                f.addr,
+                                fingerprint(&f.announce.public_key),
+                                if hosts.find_key(&f.announce.public_key).is_some() {
+                                    ", paired"
+                                } else {
+                                    ""
+                                }
+                            );
+                        }
+                    }
+                    merge(&mut l.lock().unwrap(), &found, &hosts, Instant::now());
+                }
+            });
+        if let Err(e) = spawned {
+            fwlog!("discovery: can't start: {e}");
+        }
+        Browser {
+            list,
+            stop,
+            started: Instant::now(),
+        }
+    }
+
+    /// The hosts answering now, in the picker's order.
+    pub fn hosts(&self) -> Vec<Seen> {
+        self.list.lock().unwrap().clone()
+    }
+
+    /// How long it has been looking.
+    pub fn searching_for(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        // The thread ends after its current round (under a second).
+        self.stop.store(true, Relaxed);
+    }
+}
+
 /// Where the host is. `want`: an address, a host name, or the name a host
 /// announces ("mypc wall"); empty: find one on the network, preferring the
 /// ones paired before.
@@ -393,7 +550,7 @@ pub fn writer_thread(mut w: Writer<TcpStream>, rx: Receiver<ClientMsg>, state: A
             if let Err(e) = w.send(&ClientMsg::Ping {
                 t_us: epoch.elapsed().as_micros() as u64,
             }) {
-                state.end(format!("lost the connection to the host ({e})"));
+                lost(&state, e);
                 return;
             }
         }
@@ -401,7 +558,7 @@ pub fn writer_thread(mut w: Writer<TcpStream>, rx: Receiver<ClientMsg>, state: A
             Ok(m) => {
                 let stop = matches!(m, ClientMsg::Stop { .. });
                 if let Err(e) = w.send(&m) {
-                    state.end(format!("lost the connection to the host ({e})"));
+                    lost(&state, e);
                     return;
                 }
                 if stop {
@@ -413,6 +570,13 @@ pub fn writer_thread(mut w: Writer<TcpStream>, rx: Receiver<ClientMsg>, state: A
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
+}
+
+/// A send failed: the connection is gone. The reader usually sees it too,
+/// after the host's Stopped and its reason, if one came: give it a moment.
+fn lost(state: &NetState, e: impl std::fmt::Display) {
+    std::thread::sleep(Duration::from_millis(300));
+    state.end(format!("lost the connection to the host ({e})"));
 }
 
 /// Handles what the host sends while streaming.
@@ -563,5 +727,83 @@ pub fn media_thread(mut m: Media) {
                 let _ = m.tx.send(ClientMsg::RequestIdr);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use framewall_proto::discovery::Announce;
+
+    fn found(name: &str, ip: &str, key: u8) -> Found {
+        Found {
+            addr: SocketAddr::new(ip.parse().unwrap(), DEFAULT_PORT),
+            announce: Announce {
+                name: name.into(),
+                port: DEFAULT_PORT,
+                public_key: [key; 32],
+                version: PROTOCOL_VERSION,
+            },
+        }
+    }
+
+    #[test]
+    fn merge_orders_and_forgets() {
+        let mut hosts = Hosts::default();
+        for (key, used) in [(2u8, 100u64), (3, 200)] {
+            hosts.pin(PinnedHost {
+                name: format!("pc {key}"),
+                address: format!("10.0.0.{key}"),
+                port: DEFAULT_PORT,
+                public_key: [key; 32],
+                last_used: used,
+            });
+        }
+        let t0 = Instant::now();
+        let mut list = Vec::new();
+        merge(
+            &mut list,
+            &[
+                found("zeta", "10.0.0.9", 9),
+                found("Alpha", "10.0.0.8", 8),
+                found("old", "10.0.0.2", 2),
+                found("desk", "10.0.0.3", 3),
+            ],
+            &hosts,
+            t0,
+        );
+        // Paired first, latest used at the top; then the others by name.
+        let names: Vec<&str> = list.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["desk", "old", "Alpha", "zeta"]);
+        assert!(list[0].paired && !list[2].paired);
+        // A host that moved keeps its place, at its new address.
+        merge(
+            &mut list,
+            &[found("desk", "10.0.0.33", 3)],
+            &hosts,
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0].addr.ip().to_string(), "10.0.0.33");
+        // Silent for a while: gone.
+        merge(
+            &mut list,
+            &[],
+            &hosts,
+            t0 + Duration::from_secs(6) + Duration::from_millis(500),
+        );
+        let names: Vec<&str> = list.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["desk"]);
+        merge(&mut list, &[], &hosts, t0 + Duration::from_secs(8));
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn another_version_is_listed_but_not_compatible() {
+        let mut f = found("new pc", "10.0.0.5", 5);
+        f.announce.version = PROTOCOL_VERSION + 1;
+        let mut list = Vec::new();
+        merge(&mut list, &[f], &Hosts::default(), Instant::now());
+        assert!(!list[0].compatible());
     }
 }

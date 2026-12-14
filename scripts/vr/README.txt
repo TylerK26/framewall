@@ -17,14 +17,15 @@ That installs to ~/.local/opt/framewall-vr and puts the launcher at
 "Add to Steam", then launch it from Steam. SteamVR starts new apps at
 72 Hz: set framewall-vr's refresh rate in SteamVR's video settings.
 
-Pairing: with `framewall` running on the PC, the first start shows a PIN
-in the headset. On the PC, run
+Picking the PC and pairing: the headset lists the computers running
+`framewall` on the local network; point at one and pull the trigger. The
+first time with a PC it shows a PIN; on that PC, run
 
     framewall pair PIN
 
-The headset finds the PC on the local network by itself; if it can't
-(another subnet, a VPN), set `host` in ~/.config/framewall-vr/settings.toml
-to the PC's address.
+To always connect to one PC (or reach one the list can't find: another
+subnet, a VPN), set `host` in ~/.config/framewall-vr/settings.toml to its
+address. The menu's "Switch computer" goes back to the list.
 
 Settings: ~/.config/framewall-vr/settings.toml, created with comments on
 the first start (settings.example.toml in this folder is the same). Panels

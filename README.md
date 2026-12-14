@@ -68,12 +68,13 @@ X11 sessions aren't supported and won't be.
   with Reed-Solomon parity packets (20% by default), so lost Wi-Fi packets
   are rebuilt instead of freezing the picture until the next keyframe. One
   port, 48389, for both (TCP and UDP). The headset finds hosts on the LAN by
-  itself.
+  itself and asks which one to use.
 - **Headset** (`framewall-vr`, `crates/vr`): decodes on the headset's
   hardware decoder; each frame is sampled straight from the decoder's buffer
   and converted in one GPU pass into an image that every panel shows its
-  own part of. The panels are OpenXR cylinder layers, which SteamVR
-  composites itself.
+  own part of: every monitor, physical or virtual, is its own panel, in the
+  monitors' arrangement (side by side, or above each other). The panels are
+  OpenXR cylinder layers, which SteamVR composites itself.
 - **Foveated streaming** (optional): the host sends a smaller stream than
   the wall, warped so the spot you look at keeps full resolution and the
   rest is squeezed; the headset sends where you look (eye tracking, else
@@ -205,16 +206,21 @@ SteamVR starts a new app at 72 Hz: in SteamVR's video settings, set
 framewall-vr's refresh rate to what you want (144 Hz works smoothly on the
 Steam Frame), and make sure the host has a preset at that rate.
 
-### 3. Pair
+### 3. Pick the computer and pair
 
-Start framewall-vr. It finds the PC on your network (or set `host` in its
-settings) and, the first time, shows a 4-digit PIN. On the PC:
+Start framewall-vr. It lists the computers running framewall on your
+network: point at one and pull the trigger. Paired ones come first, the
+one you used last at the top. The first time with a computer, the headset
+shows a 4-digit PIN. On that PC:
 
 ```sh
 framewall pair 1234
 ```
 
-That's it: from then on the headset connects straight away. `framewall
+From then on it connects without a PIN. To skip the list and always
+connect to one PC, set `host` in the headset's settings to its address or
+name (that also reaches a PC the list can't find: another subnet, a VPN).
+The menu's **Switch computer** goes back to the list. `framewall
 paired` lists paired headsets, `framewall forget NAME` unpairs one. The PIN
 is checked without ever being sent (SPAKE2), and each side remembers the
 other's key, so nobody else on the network can connect or listen in.
@@ -242,8 +248,12 @@ other's key, so nobody else on the network can connect or listen in.
   the keys to move it; that controller's thumbstick pushes it away or pulls
   it closer.
 - **Menu** (both grips): passthrough, recenter, panels face you, keyboard,
-  all panels smaller / bigger, foveated streaming, **edit panels**, quit
-  (pull twice), and the stream's frame rate, latency and connection.
+  all panels smaller / bigger, foveated streaming, **edit panels**, switch
+  computer, quit (pull twice), and the stream's frame rate, latency and
+  connection.
+- **Computer list:** opens at start (unless `host` is set) and from Switch
+  computer. If a connection fails or the stream ends, the list comes back
+  and says why.
 - **Edit panels** (from the menu): handles appear on every panel's corners.
   - Pull the trigger on a **corner** and drag to resize that panel; the
     other panels move to make room.

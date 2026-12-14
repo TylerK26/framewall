@@ -42,7 +42,8 @@
 #audio = true
 
 # Physical screens in the wall. They keep their current arrangement (as one
-# block) and the virtual monitors are added around it.
+# block) and the virtual monitors are added around it. The headset shows
+# every screen as its own panel, in that arrangement.
 #   "all"          every physical screen (default)
 #   "primary"      just the primary screen
 #   "DP-1 DP-2"    these screens, by the names `framewall status` shows

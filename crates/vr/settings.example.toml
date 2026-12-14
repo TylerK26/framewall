@@ -14,7 +14,7 @@ face_head = false   # true = each panel turns to face your head as you move (als
 
 # ---- Stream: these apply the next time framewall-vr starts ----
 
-host = ""           # the PC: "192.168.1.20", "mypc.local:48389" or its name ("mypc wall"); empty = find it on the network
+host = ""           # the PC: "192.168.1.20", "mypc.local:48389" or its name ("mypc wall"); empty = ask in the headset
 preset = ""         # wall preset, e.g. "2 1920x1080 144" (list them: framewall-vr --list); empty = the one at the headset's refresh rate
 bitrate_kbps = 0    # 0 = automatic; higher keeps text sharper while scrolling
 audio = true        # false = no sound from the PC
@@ -29,7 +29,8 @@ foveated = false
 foveated_scale = 0.7  # the stream's size per side, vs the wall (0.3-1; 0.7 = half the pixels)
 fovea = 0.5           # the sharp part's share of the stream per side (0.2-0.8)
 
-# Each panel's own size (1 = normal), by name: "Screens" is your PC's own
-# screens (the middle panel), "Virtual 1" the first virtual monitor (on the
-# left), "Virtual 2" the second (on the right), and so on.
+# Each panel's own size (1 = normal), by name: your PC's screens by their
+# names (as the log shows them, e.g. "DP-1", "eDP-1"; "Screens" sizes the
+# ones without a size of their own), "Virtual 1" the first virtual monitor
+# (on the left), "Virtual 2" the second (on the right), and so on.
 [panel_size]

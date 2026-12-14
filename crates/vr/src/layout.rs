@@ -2,9 +2,10 @@
 //!
 //! The host says where every monitor is in the wall stream (WallDesc); the
 //! panels keep that arrangement on a vertical cylinder around you:
-//! left/right becomes angle around you, up/down stays.
+//! left/right becomes angle around you, up/down stays. Every monitor is a
+//! panel of its own, physical screens included (split_screens).
 
-use framewall_proto::wall::{Panel, PanelKind};
+use framewall_proto::wall::{Panel, PanelKind, Rect, WallDesc};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
@@ -43,6 +44,35 @@ pub struct PanelPose {
     /// against its neighbour, or its centre), in panel units: -0.5..0.5, y up.
     pub anchor_x: f32,
     pub anchor_y: f32,
+}
+
+/// The wall's panels with every physical screen a panel of its own. The
+/// host describes its physical screens as one Screens panel (the block,
+/// in their arrangement) and lists where each screen is in the wall; each
+/// becomes a panel named after the screen (its size setting's key). Without
+/// that list, the block stays one panel.
+pub fn split_screens(wall: &WallDesc) -> Vec<Panel> {
+    let mut v = Vec::new();
+    for p in &wall.panels {
+        if p.kind == PanelKind::Screens {
+            let inside: Vec<(String, Rect)> = wall
+                .screens
+                .iter()
+                .filter_map(|(name, r)| p.rect.intersect(r).map(|r| (name.clone(), r)))
+                .filter(|(_, r)| r.w > 0 && r.h > 0)
+                .collect();
+            if !inside.is_empty() {
+                v.extend(inside.into_iter().map(|(name, rect)| Panel {
+                    name,
+                    kind: PanelKind::Screens,
+                    rect,
+                }));
+                continue;
+            }
+        }
+        v.push(p.clone());
+    }
+    sorted_panels(&v)
 }
 
 /// The panels in a stable order: left to right, then top to bottom.
@@ -86,17 +116,32 @@ pub fn place_panels(
         h[i] = r.h as f32 / ppm * s;
         ox[i] = (r.x as f32 + r.w as f32 / 2.0 - wall_w as f32 / 2.0) / ppm;
     }
-    // The anchor: the physical screens, else the panel nearest the middle.
+    // The anchor: the physical screen nearest the middle (the biggest of
+    // those, as with screens stacked above each other), else the panel
+    // nearest the middle.
     let screens = |i: usize| panels[i].kind == PanelKind::Screens;
+    let area = |i: usize| rect(i).w as i64 * rect(i).h as i64;
     let mut anchor = 0;
-    for i in 0..n {
-        if screens(i) || (!screens(anchor) && ox[i].abs() < ox[anchor].abs()) {
+    for i in 1..n {
+        let better = match (screens(i), screens(anchor)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => {
+                let (d, da) = (ox[i].abs(), ox[anchor].abs());
+                d < da - 1e-3 || ((d - da).abs() <= 1e-3 && area(i) > area(anchor))
+            }
+        };
+        if better {
             anchor = i;
         }
     }
 
-    // Rows: bands of panels whose vertical extents overlap in the wall.
-    let mut order: Vec<usize> = (0..n).collect();
+    // Rows: bands of panels whose vertical extents overlap in the wall. With
+    // physical screens, the bands are theirs (screens above each other stay
+    // above each other) and the virtual monitors, which the host centres on
+    // the whole block, join the anchor's row.
+    let has_screens = (0..n).any(screens);
+    let mut order: Vec<usize> = (0..n).filter(|&i| !has_screens || screens(i)).collect();
     order.sort_by_key(|&i| rect(i).y); // stable, like std::sort on distinct keys
     let mut rows: Vec<Vec<usize>> = Vec::new();
     let mut bands: Vec<(i32, i32)> = Vec::new(); // top, bottom in wall pixels
@@ -111,6 +156,38 @@ pub fn place_panels(
         let b = bands.last_mut().unwrap();
         b.1 = b.1.max(r.y + r.h);
         row_of[i] = rows.len() - 1;
+    }
+    if has_screens {
+        // The others: the anchor's row if they reach into it, else a row
+        // they reach into, else a row of their own; rows top to bottom.
+        let overlaps = |i: usize, b: (i32, i32)| rect(i).y < b.1 && rect(i).y + rect(i).h > b.0;
+        let ra = row_of[anchor];
+        let mut others: Vec<usize> = (0..n).filter(|&i| !screens(i)).collect();
+        others.sort_by_key(|&i| rect(i).y);
+        for i in others {
+            let r = if overlaps(i, bands[ra]) {
+                ra
+            } else if let Some(r) = (0..rows.len()).find(|&r| overlaps(i, bands[r])) {
+                r
+            } else {
+                rows.push(Vec::new());
+                bands.push((rect(i).y, rect(i).y + rect(i).h));
+                rows.len() - 1
+            };
+            rows[r].push(i);
+        }
+        let mut by_top: Vec<usize> = (0..rows.len()).collect();
+        by_top.sort_by_key(|&r| bands[r].0);
+        rows = by_top
+            .iter()
+            .map(|&r| std::mem::take(&mut rows[r]))
+            .collect();
+        bands = by_top.iter().map(|&r| bands[r]).collect();
+        for (r, row) in rows.iter().enumerate() {
+            for &i in row {
+                row_of[i] = r;
+            }
+        }
     }
 
     // Horizontal: chain each row outwards from its fixed point.
@@ -315,5 +392,145 @@ mod tests {
         let bottom_of_top = poses[0].y - poses[0].height_m / 2.0;
         let top_of_screens = poses[1].y + poses[1].height_m / 2.0;
         assert!(approx(bottom_of_top - top_of_screens, p.gap));
+    }
+
+    fn desc(count: u32, screens: &[(&str, Rect)]) -> WallDesc {
+        let x0 = screens.iter().map(|(_, r)| r.x).min().unwrap_or(0);
+        let y0 = screens.iter().map(|(_, r)| r.y).min().unwrap_or(0);
+        let bw = screens.iter().map(|(_, r)| r.x + r.w).max().unwrap_or(0) - x0;
+        let bh = screens.iter().map(|(_, r)| r.y + r.h).max().unwrap_or(0) - y0;
+        let preset = Preset {
+            count,
+            width: 1920,
+            height: 1080,
+            hz: 90,
+        };
+        let (w, h, panels) = layout(&preset, (bw as u32, bh as u32));
+        let block = panels
+            .iter()
+            .find(|p| p.kind == PanelKind::Screens)
+            .map(|p| p.rect)
+            .unwrap();
+        WallDesc {
+            width: w,
+            height: h,
+            hz: 90,
+            panels,
+            screens: screens
+                .iter()
+                .map(|(n, r)| {
+                    (
+                        n.to_string(),
+                        Rect::new(block.x + r.x - x0, block.y + r.y - y0, r.w, r.h),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn names(panels: &[Panel]) -> Vec<&str> {
+        panels.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    /// No two poses overlap (in metres, on the unrolled cylinder).
+    fn no_overlaps(poses: &[PanelPose], radius: f32) {
+        for (i, a) in poses.iter().enumerate() {
+            for b in &poses[i + 1..] {
+                let dx = (a.theta - b.theta).abs() * radius;
+                let dy = (a.y - b.y).abs();
+                assert!(
+                    dx + 1e-3 >= (a.width_m + b.width_m) / 2.0
+                        || dy + 1e-3 >= (a.height_m + b.height_m) / 2.0,
+                    "{a:?} overlaps {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn side_by_side_screens_are_panels() {
+        let d = desc(
+            2,
+            &[
+                ("DP-1", Rect::new(0, 0, 2560, 1440)),
+                ("DP-2", Rect::new(2560, 0, 1920, 1080)),
+            ],
+        );
+        let panels = split_screens(&d);
+        assert_eq!(names(&panels), ["Virtual 1", "DP-1", "DP-2", "Virtual 2"]);
+        let pl = Placement::default();
+        let poses = place_panels(d.width as i32, d.height as i32, &panels, &pl, &[1.0; 4]);
+        // One row, left to right.
+        assert!(poses.windows(2).all(|w| w[0].theta < w[1].theta));
+        no_overlaps(&poses, pl.radius);
+        // A screen bigger: still no overlaps, and its neighbour moves out.
+        let bigger = place_panels(
+            d.width as i32,
+            d.height as i32,
+            &panels,
+            &pl,
+            &[1.0, 1.0, 1.5, 1.0],
+        );
+        no_overlaps(&bigger, pl.radius);
+        assert!(bigger[3].theta > poses[3].theta);
+    }
+
+    #[test]
+    fn stacked_screens_stay_stacked() {
+        // A laptop under a bigger monitor.
+        let d = desc(
+            2,
+            &[
+                ("DP-1", Rect::new(0, 0, 2560, 1440)),
+                ("eDP-1", Rect::new(320, 1440, 1920, 1200)),
+            ],
+        );
+        let panels = split_screens(&d);
+        let i = |n: &str| panels.iter().position(|p| p.name == n).unwrap();
+        let pl = Placement::default();
+        let poses = place_panels(d.width as i32, d.height as i32, &panels, &pl, &[1.0; 4]);
+        no_overlaps(&poses, pl.radius);
+        let (mon, lap) = (poses[i("DP-1")], poses[i("eDP-1")]);
+        assert!(
+            lap.y < mon.y - mon.height_m / 2.0,
+            "the laptop is below the monitor"
+        );
+        assert!(approx(lap.theta, mon.theta), "and under it");
+        // The virtual monitors are beside the monitor, at its height.
+        for v in ["Virtual 1", "Virtual 2"] {
+            assert!(approx(poses[i(v)].y, mon.y));
+        }
+        assert!(poses[i("Virtual 1")].theta < mon.theta && poses[i("Virtual 2")].theta > mon.theta);
+    }
+
+    #[test]
+    fn without_the_screen_list_the_block_stays_one_panel() {
+        let mut d = desc(2, &[("DP-1", Rect::new(0, 0, 1920, 1080))]);
+        d.screens.clear();
+        assert_eq!(
+            names(&split_screens(&d)),
+            ["Virtual 1", "Screens", "Virtual 2"]
+        );
+        // A wall with no physical screens.
+        let (w, h, panels) = layout(
+            &Preset {
+                count: 3,
+                width: 1920,
+                height: 1080,
+                hz: 90,
+            },
+            (0, 0),
+        );
+        let d = WallDesc {
+            width: w,
+            height: h,
+            hz: 90,
+            panels,
+            screens: Vec::new(),
+        };
+        assert_eq!(
+            names(&split_screens(&d)),
+            ["Virtual 1", "Virtual 2", "Virtual 3"]
+        );
     }
 }
