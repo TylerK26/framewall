@@ -15,7 +15,7 @@ needed.
 |---|---|
 | **niri** | Tested with the Steam Frame: virtual monitors, 144 Hz, foveation, input, sound, panel editing |
 | **KDE Plasma 6** (Wayland) | Tested with the Steam Frame (NVIDIA) |
-| **Windows 10/11** | Untested in this version |
+| **Windows 10/11** | Tested with the Steam Frame, installed from the release package: virtual monitors, video, one panel per monitor, input, sound |
 | **Sway, Hyprland** | Tested headless, without a headset: virtual monitors, screen arrangement, capture, foveation, sound |
 | **GNOME** (Wayland) | Tested headless, without a headset: virtual monitors, screen arrangement, capture, foveation, sound |
 | Other wlroots-style compositors (labwc, Wayfire, river, ...) | Untested in this version |
