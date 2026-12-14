@@ -59,6 +59,8 @@ struct Active {
     id: u64,
     headset: String,
     control: TcpStream,
+    /// The control channel's sending half (shared with the session).
+    writer: Arc<Mutex<Writer<TcpStream>>>,
     opener: Opener,
     out: Arc<Mutex<MediaOut>>,
     last_hello: Option<Instant>,
@@ -187,8 +189,7 @@ impl Host {
     pub fn shutdown(&self) {
         let old = self.active.lock().unwrap().take();
         if let Some(a) = old {
-            let _ = a.control.shutdown(Shutdown::Both);
-            drop(a);
+            a.end("framewall stopped on the PC");
         }
         if let Err(e) = self.wall.lock().unwrap().down() {
             log::warn!("taking the wall down: {e:#}");
@@ -407,7 +408,7 @@ impl Host {
         let control = ch.get_ref().try_clone()?;
         let (mut reader, writer) = ch.split(|s| s.try_clone())?;
         let writer = Arc::new(Mutex::new(writer));
-        let started = match self.start_stream(id, name, peer, hash, &req, control) {
+        let started = match self.start_stream(id, name, peer, hash, &req, control, writer.clone()) {
             Ok(s) => s,
             Err(e) => {
                 log::error!("[{id}] starting the stream: {e:#}");
@@ -613,13 +614,13 @@ impl Host {
         hash: &[u8; 32],
         req: &StartRequest,
         control: TcpStream,
+        writer: Arc<Mutex<Writer<TcpStream>>>,
     ) -> Result<Started> {
         // One stream at a time: stop the one running.
         let old = self.active.lock().unwrap().take();
         if let Some(o) = old {
             log::info!("[{}] \"{}\" replaced by [{id}] \"{name}\"", o.id, o.headset);
-            let _ = o.control.shutdown(Shutdown::Both);
-            drop(o);
+            o.end(&format!("\"{name}\" started streaming from this PC"));
         }
         let preset = pick_preset(&self.cfg.presets, req.preset.as_ref(), req.display_hz)
             .context("no wall presets in the config")?;
@@ -698,6 +699,7 @@ impl Host {
             id,
             headset: name.to_string(),
             control,
+            writer,
             opener: Opener::new(&keys.client_to_host, Direction::ClientToHost),
             out,
             last_hello: None,
@@ -732,7 +734,7 @@ impl Host {
             "down" => {
                 let old = self.active.lock().unwrap().take();
                 if let Some(a) = old {
-                    let _ = a.control.shutdown(Shutdown::Both);
+                    a.end("the wall was closed on the PC (framewall down)");
                 }
                 self.wall.lock().unwrap().down()?;
                 Ok("wall down, screens back where they were\n".into())
@@ -847,6 +849,18 @@ impl Host {
 }
 
 impl Active {
+    /// Ends the session: tells the headset why, then closes the connection.
+    fn end(self, reason: &str) {
+        log::info!("[{}] ending: {reason}", self.id);
+        if let Ok(mut w) = self.writer.try_lock() {
+            let _ = w.send(&HostMsg::Stopped { reason: reason.to_string() });
+        } else {
+            // Busy (a send stuck on a full socket): don't wait for it.
+            log::warn!("[{}] couldn't tell the headset why", self.id);
+        }
+        let _ = self.control.shutdown(Shutdown::Both);
+    }
+
     fn input_event(&mut self, ev: InputEvent) {
         let Some(i) = self.input.as_mut() else { return };
         match ev {
