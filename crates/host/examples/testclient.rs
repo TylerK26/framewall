@@ -8,7 +8,7 @@
 //! --preset "2 1920x1080 60", --foveated, --loss PCT (drop received media
 //! packets at random), --out FILE (write the video's access units),
 //! --no-audio, --verify-fake (check the fake encoder's frames byte for byte),
-//! --keep-wall.
+//! --keep-wall, --no-input (send no mouse or gamepad events: a real desktop).
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream, UdpSocket};
@@ -38,6 +38,7 @@ struct Opts {
     audio: bool,
     verify_fake: bool,
     keep_wall: bool,
+    input: bool,
 }
 
 fn opts() -> Result<Opts> {
@@ -53,6 +54,7 @@ fn opts() -> Result<Opts> {
         audio: true,
         verify_fake: false,
         keep_wall: false,
+        input: true,
     };
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
@@ -69,6 +71,7 @@ fn opts() -> Result<Opts> {
             "--no-audio" => o.audio = false,
             "--verify-fake" => o.verify_fake = true,
             "--keep-wall" => o.keep_wall = true,
+            "--no-input" => o.input = false,
             _ => bail!("unknown option {k}"),
         }
     }
@@ -219,8 +222,10 @@ fn main() -> Result<()> {
             w.send(&ClientMsg::Ping { t_us: epoch.elapsed().as_micros() as u64 })?;
             // Some input: the fake host echoes the gamepad's triggers as rumble.
             input_n += 1;
-            w.send(&ClientMsg::Input(InputEvent::MouseMove { x: 100 * input_n, y: 50 }))?;
-            w.send(&ClientMsg::Input(InputEvent::Gamepad(Some(GamepadState { lt: 200, ..Default::default() }))))?;
+            if o.input {
+                w.send(&ClientMsg::Input(InputEvent::MouseMove { x: 100 * input_n, y: 50 }))?;
+                w.send(&ClientMsg::Input(InputEvent::Gamepad(Some(GamepadState { lt: 200, ..Default::default() }))))?;
+            }
             if o.foveated {
                 w.send(&ClientMsg::Fovea { cx: 160 * input_n, cy: 400 })?;
             }
