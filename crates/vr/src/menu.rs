@@ -9,7 +9,7 @@
 //! "Edit panels" switches it to the editing page (see edit.rs), which stays
 //! open while you edit: Gap -/+ · All panels -/+ · Reset sizes · Done.
 
-use crate::canvas::{grey, rgb8, Canvas};
+use crate::canvas::{self, grey, rgb8, Canvas};
 use crate::math::{Pose, Quad, Quat, V3};
 
 pub const W: i32 = 640;
@@ -344,8 +344,8 @@ impl Menu {
         if self.page == Page::Main {
             let last = bs.last().unwrap();
             let mut y = last.y + last.h + 22;
-            for line in &s.info {
-                c.text(line, 28, y, 2, grey(165));
+            for line in s.info.iter().flat_map(|l| canvas::wrap(l, 2, W - 56)) {
+                c.text(&line, 28, y, 2, grey(165));
                 y += 22;
             }
         }

@@ -401,22 +401,56 @@ fn ray_quad(a: V3, b: V3, head: V3) -> Option<(Pose, f32)> {
 const NOTICE_W: i32 = 1000;
 const NOTICE_H: i32 = 320;
 
+/// Margin around the notice's text.
+const NOTICE_PAD: i32 = 32;
+
+/// Draws the notice: `lines` are paragraphs, each at its own scale,
+/// wrapped to the notice's width; if they don't all fit, the last line
+/// shown ends in "...".
 fn draw_notice(c: &mut Canvas, title: &str, lines: &[(String, i32)]) {
     c.clear(0);
     c.fill(0, 0, NOTICE_W, NOTICE_H, rgb8(22, 24, 30));
     c.fill(0, 0, NOTICE_W, 4, rgb8(90, 140, 220));
-    c.text(title, 32, 28, 4, grey(235));
+    let inner = NOTICE_W - 2 * NOTICE_PAD;
+    let title_scale = if canvas::text_width(title, 4) <= inner {
+        4
+    } else {
+        3
+    };
+    let title = canvas::wrap(title, title_scale, inner).remove(0);
+    c.text(&title, NOTICE_PAD, 28, title_scale, grey(235));
+    // (text, scale, y)
+    let mut placed: Vec<(String, i32, i32)> = Vec::new();
     let mut y = 92;
-    for (text, scale) in lines {
+    let mut cut = false;
+    'paragraphs: for (text, scale) in lines {
+        for line in canvas::wrap(text, *scale, inner) {
+            if y + 8 * scale > NOTICE_H - 12 {
+                cut = true;
+                break 'paragraphs;
+            }
+            placed.push((line, *scale, y));
+            y += 8 * scale + 8;
+        }
+        y += 10;
+    }
+    if cut {
+        if let Some((line, scale, _)) = placed.last_mut() {
+            let max = (inner / (8 * *scale)) as usize;
+            let mut short: String = line.chars().take(max.saturating_sub(3)).collect();
+            short.push_str("...");
+            *line = short;
+        }
+    }
+    for (line, scale, y) in &placed {
         c.text_centred(
-            text,
+            line,
             0,
             NOTICE_W,
-            y,
+            *y,
             *scale,
             grey(if *scale > 3 { 250 } else { 200 }),
         );
-        y += 8 * scale + 18;
     }
 }
 
@@ -1237,22 +1271,8 @@ fn run() -> Result<i32> {
 
         // The notice: progress while connecting, or why it stopped.
         let wanted: Option<(String, Vec<(String, i32)>)> = if let Some((title, msg, _)) = &failure {
-            let mut lines = Vec::new();
-            let mut line = String::new();
-            for word in msg.split_whitespace() {
-                if line.len() + word.len() + 1 > 54 {
-                    lines.push((std::mem::take(&mut line), 2));
-                }
-                if !line.is_empty() {
-                    line.push(' ');
-                }
-                line.push_str(word);
-            }
-            if !line.is_empty() {
-                lines.push((line, 2));
-            }
-            lines.truncate(8);
-            Some((title.to_string(), lines))
+            // draw_notice wraps it.
+            Some((title.to_string(), vec![(msg.to_string(), 2)]))
         } else if stream.is_none() {
             progress.status.lock().unwrap().as_ref().map(notice_lines)
         } else {
@@ -1439,6 +1459,42 @@ mod tests {
         assert!((y - v3(0.0, 0.0, -1.0)).len() < 1e-4);
         assert!(z.y > 0.9);
         assert!(ray_quad(V3::default(), v3(0.0, 0.0, 0.001), V3::default()).is_none());
+    }
+
+    #[test]
+    fn notice_text_stays_in_the_box() {
+        let bg = rgb8(22, 24, 30);
+        let (title, lines) = notice_lines(&Status::Starting(
+            "TylerCachyLaptop wall with a long name".into(),
+        ));
+        let check = |title: &str, lines: &[(String, i32)]| {
+            let mut c = Canvas::new(NOTICE_W, NOTICE_H);
+            draw_notice(&mut c, title, lines);
+            for y in 4..NOTICE_H {
+                for x in (0..NOTICE_PAD / 2).chain(NOTICE_W - NOTICE_PAD / 2..NOTICE_W) {
+                    assert_eq!(c.px[(y * NOTICE_W + x) as usize], bg, "text at {x},{y}");
+                }
+            }
+            for x in 0..NOTICE_W {
+                assert_eq!(
+                    c.px[((NOTICE_H - 1) * NOTICE_W + x) as usize],
+                    bg,
+                    "text at the bottom"
+                );
+            }
+        };
+        check(&title, &lines);
+        let (title, lines) = notice_lines(&Status::Pairing {
+            host: "TylerCachyLaptop wall".into(),
+            pin: "1234".into(),
+            note: Some("the last one expired".into()),
+        });
+        check(&title, &lines);
+        let long = "the connection to the host was lost because something went wrong ".repeat(8);
+        check(
+            "A very long title that cannot possibly fit on one line",
+            &[(long, 2)],
+        );
     }
 
     #[test]

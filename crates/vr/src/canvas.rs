@@ -83,6 +83,35 @@ pub fn text_width(s: &str, scale: i32) -> i32 {
     s.chars().count() as i32 * 8 * scale
 }
 
+/// Splits `s` into lines at most `max_w` pixels wide at `scale`, between
+/// words (a word longer than a line is cut).
+pub fn wrap(s: &str, scale: i32, max_w: i32) -> Vec<String> {
+    let max = (max_w / (8 * scale)).max(1) as usize;
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in s.split_whitespace() {
+        let mut word: Vec<char> = word.chars().collect();
+        let len = line.chars().count();
+        if len > 0 && len + 1 + word.len() > max {
+            lines.push(std::mem::take(&mut line));
+        }
+        while word.len() > max {
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            lines.push(word.drain(..max).collect());
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.extend(word);
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +125,14 @@ mod tests {
         c.text("A", 10, 0, 2, 9);
         assert!(c.px.iter().filter(|&&p| p == 9).count() > 20);
         assert_eq!(text_width("abc", 3), 72);
+        // 5 characters a line.
+        assert_eq!(
+            wrap("Starting the wall on a PC", 1, 40),
+            ["Start", "ing", "the", "wall", "on a", "PC"]
+        );
+        assert_eq!(wrap("one two three", 1, 80), ["one two", "three"]);
+        assert_eq!(wrap("short", 2, 1000), ["short"]);
+        assert_eq!(wrap("", 2, 100), [""]);
         assert_eq!(rgba(1.0, 0.0, 0.0, 0.5) & 0xff, 128);
         assert_eq!(rgb8(1, 2, 3), 0xff030201);
     }
