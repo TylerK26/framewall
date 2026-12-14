@@ -346,6 +346,42 @@ The headset app cross-compiles from any Linux PC with `cargo-zigbuild`
 (`scripts/vr/package.sh`); the Windows zip is built by the `windows`
 workflow.
 
+## Credits
+
+framewall builds on these projects, each under its own license:
+
+- [FFmpeg](https://ffmpeg.org) encodes the video. The Windows zip ships
+  [BtbN's FFmpeg builds](https://github.com/BtbN/FFmpeg-Builds) (GPL, with
+  x264 and x265).
+- [SudoVDA](https://github.com/SudoMaker/SudoVDA) makes the virtual monitors
+  on Windows. The Windows zip ships the driver files from
+  [Apollo](https://github.com/ClassicOldSong/Apollo)'s installer.
+- [ViGEmBus](https://github.com/nefarius/ViGEmBus) and
+  [nefcon](https://github.com/nefarius/nefcon) provide the Xbox controller on
+  Windows and install it.
+- [PipeWire](https://pipewire.org) carries the sound and the GNOME and KDE
+  captures on Linux.
+- [OpenXR](https://www.khronos.org/openxr/) and SteamVR run the headset app,
+  [Vulkan](https://www.vulkan.org) draws it.
+- Rust crates, among them [snow](https://github.com/mcginty/snow) (the Noise
+  protocol), [spake2](https://github.com/RustCrypto/PAKEs) (PIN pairing),
+  [reed-solomon-simd](https://github.com/AndersTrier/reed-solomon-simd)
+  (error correction), [ash](https://github.com/ash-rs/ash),
+  [openxr](https://github.com/Ralith/openxrs),
+  [wayland-rs](https://github.com/Smithay/wayland-rs),
+  [pipewire-rs](https://gitlab.freedesktop.org/pipewire/pipewire-rs),
+  [zbus](https://github.com/z-galaxy/zbus),
+  [windows-rs](https://github.com/microsoft/windows-rs),
+  [vigem-client](https://github.com/CasualX/vigem-client) and
+  [font8x8](https://gitlab.com/saibatizoku/font8x8-rs).
+
+framewall 0.3 was built on [Sunshine](https://github.com/LizardByte/Sunshine)
+and [Moonlight](https://moonlight-stream.org); 1.0 replaces them with its own
+code.
+
+Each package lists what it ships: the Windows zip in `licenses/NOTICE.txt`,
+the Linux and headset packages in `LICENSES/rust-crates.txt`.
+
 ## License
 
 GPL-3.0-or-later.

@@ -53,6 +53,10 @@ jobs:
           cp target/release/framewall target/release/framewall-vkms-helper "$dir/bin/"
           cp -r scripts/linux "$dir/scripts"
           cp crates/host-api/config.example.toml README.md LICENSE "$dir/"
+          # The Rust crates built into the two programs, with their licenses.
+          mkdir -p "$dir/LICENSES"
+          cargo tree --locked -p framewall -p framewall-linux --target x86_64-unknown-linux-gnu -e normal,build \
+            --prefix none -f '{p}  {l}  {r}' | sed 's/ (\*)$//; s/ ([^)]*framewall[^)]*)//' | sort -u > "$dir/LICENSES/rust-crates.txt"
           tar czf "$dir.tar.gz" "$dir"
           sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"
           echo "TARBALL=$dir.tar.gz" >> "$GITHUB_ENV"
