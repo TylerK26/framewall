@@ -1,0 +1,67 @@
+name: linux
+
+# Tests, and the Linux host build: framewall + framewall-vkms-helper in a
+# tarball with the install script. Tags like 1.0.0 publish it as a release.
+
+on:
+  push:
+    branches: [main]
+    tags: ['[0-9]*.[0-9]*.[0-9]*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Protocol and host core tests
+        run: |
+          cargo test -p framewall-proto -p framewall-host-api
+          cargo test -p framewall --no-default-features
+      - name: End-to-end (fake platform)
+        run: scripts/test-e2e.sh
+
+  build:
+    runs-on: ubuntu-24.04
+    # Arch: current FFmpeg, PipeWire and Vulkan headers, like the desktops
+    # framewall runs on.
+    container: archlinux:latest
+    steps:
+      - name: Packages
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rustup clang ffmpeg pipewire libpipewire \
+            libva vulkan-headers vulkan-icd-loader shaderc wayland
+          rustup default stable
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build --release --locked -p framewall --bin framewall -p framewall-linux --bin framewall-vkms-helper
+      - name: Test
+        run: cargo test --locked -p framewall-linux -p framewall-linux-video
+      - name: Package
+        run: |
+          # Release tags (1.0.0) name the package; anything else (main, a
+          # pull request's N/merge) uses the commit.
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=$GITHUB_REF_NAME; else version=${GITHUB_SHA::7}; fi
+          dir=framewall-$version-linux-x86_64
+          mkdir -p "$dir/bin"
+          cp target/release/framewall target/release/framewall-vkms-helper "$dir/bin/"
+          cp -r scripts/linux "$dir/scripts"
+          cp crates/host-api/config.example.toml README.md LICENSE "$dir/"
+          tar czf "$dir.tar.gz" "$dir"
+          sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"
+          echo "TARBALL=$dir.tar.gz" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: framewall-linux-x86_64
+          path: framewall-*-linux-x86_64.tar.gz*
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: framewall-*-linux-x86_64.tar.gz*

@@ -1,0 +1,115 @@
+// framewall: compose the captured screens into the wall, warp it around the
+// fovea (foveated streams) and write NV12 (BT.709, limited range) into a
+// linear buffer. One invocation makes a 4x2 block: two words of luma (one
+// per row) and one word of chroma (two U,V pairs, each the mean of a 2x2
+// quad).
+//
+// Copyright (C) 2026 framewall contributors. GPL-3.0-or-later.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const int MAX_SOURCES = 8;
+
+layout(set = 0, binding = 0) uniform sampler2D srcs[MAX_SOURCES];
+
+struct Source {
+    vec4 rect;  // where it goes in the wall: x, y, w, h (wall pixels)
+    vec4 uv;    // which part of the texture: u0, v0, u1, v1
+    ivec4 flags; // x: shown (0 = black), y: flip vertically
+};
+
+layout(std140, set = 0, binding = 1) uniform Sources {
+    Source src[MAX_SOURCES];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer Out {
+    uint words[];
+};
+
+layout(push_constant) uniform Params {
+    ivec2 wall;   // S: the wall (source) size
+    ivec2 dst;    // D: the picture's size
+    ivec4 ax;     // x warp: a, f, dl, foveated (0 = plain scale)
+    ivec4 ay;     // y warp
+    int nsrc;
+    int pitch;    // bytes per row, luma and chroma
+    int uv_offset; // bytes to the chroma plane
+    int pad;
+} pc;
+
+// framewall_proto::fovea::Axis::to_source
+float to_source(float d, int s, int dsz, ivec4 a) {
+    if (a.w == 0) {
+        return d * float(s) / float(dsz);
+    }
+    float A = float(a.x), F = float(a.y), DL = float(a.z);
+    float dr = float(dsz) - DL - F;
+    float sr = float(s) - A - F;
+    if (d < DL) {
+        return DL > 0.0 ? d * A / DL : 0.0;
+    }
+    if (d < DL + F) {
+        return A + (d - DL);
+    }
+    return A + F + (dr > 0.0 ? (d - DL - F) * sr / dr : 0.0);
+}
+
+vec3 fetch(vec2 p) {
+    for (int i = 0; i < pc.nsrc; i++) {
+        vec4 r = src[i].rect;
+        if (p.x >= r.x && p.y >= r.y && p.x < r.x + r.z && p.y < r.y + r.w) {
+            if (src[i].flags.x == 0) {
+                return vec3(0.0);
+            }
+            vec2 t = (p - r.xy) / r.zw;
+            if (src[i].flags.y != 0) {
+                t.y = 1.0 - t.y;
+            }
+            vec2 uv = mix(src[i].uv.xy, src[i].uv.zw, t);
+            return textureLod(srcs[i], uv, 0.0).rgb;
+        }
+    }
+    return vec3(0.0);
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+uint y8(vec3 c) {
+    return uint(clamp(16.0 + 219.0 * luma(c) + 0.5, 0.0, 255.0));
+}
+
+uint uv16(vec3 c) {
+    float y = luma(c);
+    float u = 128.0 + 224.0 * (c.b - y) / 1.8556;
+    float v = 128.0 + 224.0 * (c.r - y) / 1.5748;
+    return uint(clamp(u + 0.5, 0.0, 255.0)) | (uint(clamp(v + 0.5, 0.0, 255.0)) << 8);
+}
+
+void main() {
+    int x0 = int(gl_GlobalInvocationID.x) * 4;
+    int y0 = int(gl_GlobalInvocationID.y) * 2;
+    if (x0 >= pc.dst.x || y0 >= pc.dst.y) {
+        return;
+    }
+    float sx[4];
+    for (int i = 0; i < 4; i++) {
+        sx[i] = to_source(float(x0 + i) + 0.5, pc.wall.x, pc.dst.x, pc.ax);
+    }
+    vec3 c[8];
+    for (int j = 0; j < 2; j++) {
+        float sy = to_source(float(y0 + j) + 0.5, pc.wall.y, pc.dst.y, pc.ay);
+        for (int i = 0; i < 4; i++) {
+            c[j * 4 + i] = fetch(vec2(sx[i], sy));
+        }
+    }
+    for (int j = 0; j < 2; j++) {
+        uint w = y8(c[j * 4]) | (y8(c[j * 4 + 1]) << 8) | (y8(c[j * 4 + 2]) << 16) | (y8(c[j * 4 + 3]) << 24);
+        words[((y0 + j) * pc.pitch + x0) / 4] = w;
+    }
+    vec3 q0 = (c[0] + c[1] + c[4] + c[5]) * 0.25;
+    vec3 q1 = (c[2] + c[3] + c[6] + c[7]) * 0.25;
+    words[(pc.uv_offset + (y0 / 2) * pc.pitch + x0) / 4] = uv16(q0) | (uv16(q1) << 16);
+}

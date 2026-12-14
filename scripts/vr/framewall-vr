@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# framewall-vr launcher: add this to Steam as a non-Steam game and launch it
+# from Steam. It shows the wall from the framewall host on your PC as
+# separate curved panels around you (a native OpenXR app). In SteamVR's
+# video settings, set this app's refresh rate to the one you want (e.g.
+# 144 Hz).
+#
+# The first time, the headset shows a PIN: on the PC, run
+#   framewall pair PIN
+#
+# Extra arguments go to framewall-vr, e.g. --preset "2 1920x1080 144".
+# Settings: ~/.config/framewall-vr/settings.toml.  Log: ~/.cache/framewall-vr.log.
+#
+# Copyright (C) 2026 framewall contributors. GPL-3.0-or-later.
+BIN="$HOME/.local/opt/framewall-vr/framewall-vr"
+
+log="$HOME/.cache/framewall-vr.log"
+mkdir -p "$HOME/.cache"
+# Keep the previous run's log next to the new one.
+[[ -f "$log" ]] && mv -f "$log" "$log.1"
+exec "$BIN" "$@" 2>>"$log"

@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/proto",
+    "crates/host-api",
+    "crates/host-linux",
+    "crates/host-linux-video",
+    "crates/host-windows",
+    "crates/host",
+    "crates/vr",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/TylerK26/framewall"
+rust-version = "1.85"
+
+[workspace.dependencies]
+framewall-proto = { path = "crates/proto" }
+framewall-host-api = { path = "crates/host-api" }
+framewall-linux = { path = "crates/host-linux" }
+framewall-linux-video = { path = "crates/host-linux-video" }
+framewall-windows = { path = "crates/host-windows" }
+anyhow = "1"
+thiserror = "2"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+toml = "0.8"
+rand = "0.8"
+libc = "0.2"
+libloading = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = "line-tables-only"
+panic = "unwind"
+
+# The protocol's hot paths (FEC, AEAD) stay fast in debug builds too.
+[profile.dev.package."*"]
+opt-level = 2
+[profile.dev.package.framewall-proto]
+opt-level = 2

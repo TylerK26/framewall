@@ -1,0 +1,24 @@
+[package]
+name = "framewall-vr"
+description = "framewall headset app: the wall as curved panels in VR (OpenXR, Steam Frame)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "framewall-vr"
+path = "src/main.rs"
+
+[dependencies]
+framewall-proto.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+toml.workspace = true
+libc.workspace = true
+libloading.workspace = true
+toml_edit = "0.22"
+font8x8 = { version = "0.3", default-features = false }
+# Everything system-side is loaded at run time: no C toolchain or SDKs needed
+# to build, and the binary runs on whatever SteamOS ships.
+openxr = { version = "0.23", default-features = false, features = ["loaded"] }
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug"] }

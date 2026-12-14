@@ -1,0 +1,68 @@
+# framewall host config (TOML). Linux: ~/.config/framewall/config.toml;
+# Windows: %APPDATA%\framewall\config.toml. framewall reads it when the
+# service starts: after changing anything, run `framewall restart` (pairing
+# is kept). Settings left out keep the defaults shown here.
+
+# How this PC shows up in the headset. Default: "<computer name> wall".
+#name = "my-pc wall"
+
+# The port: TCP for the headset's connection, UDP for the picture and sound
+# (the same number for both). Open both in your firewall.
+#port = 48389
+
+# Video encoder and GPU. auto (default) picks them each time a stream starts:
+#   Linux: the GPU the desktop draws on (its screen buffers can only be read
+#     there), so a hybrid laptop works in any MUX mode:
+#       Intel / AMD -> vaapi; NVIDIA -> nvenc
+#   Windows: the GPU of the primary screen (the virtual monitors render
+#     there too): nvenc, amf or qsv by vendor.
+# `framewall status` shows what it picked. Set these only to override:
+#   encoder  Linux: vaapi | nvenc | vulkan | software
+#            Windows: nvenc | amf | qsv | software
+#   adapter  Linux: the GPU's render node, e.g. "/dev/dri/renderD128"
+#            Windows: the GPU's name as in Task Manager, e.g. "NVIDIA GeForce RTX 5060 Laptop GPU"
+#encoder = "auto"
+#adapter = ""
+
+# Linux, VA-API encoder preset: speed (default) | balanced | quality | auto.
+# "speed" is the encoder's fastest level, which 144 Hz walls need.
+#vaapi_quality = "speed"
+
+# Forward error correction: extra packets (per 100 of the picture's) that
+# let the headset rebuild lost ones. Over Wi-Fi, short bursts of loss
+# otherwise stall the picture until a fresh keyframe arrives; 40 rides out
+# bigger bursts for 20% more bandwidth.
+#fec_percent = 20
+
+# The highest video bitrate (kbit/s). The headset asks for one (its
+# `bitrate_kbps`), or the host picks one from the stream size.
+#max_bitrate_kbps = 200000
+
+# Stream the PC's sound to the headset.
+#audio = true
+
+# Physical screens in the wall. They keep their current arrangement (as one
+# block) and the virtual monitors are added around it. The headset shows
+# every screen as its own panel, in that arrangement.
+#   "all"          every physical screen (default)
+#   "primary"      just the primary screen
+#   "DP-1 DP-2"    these screens, by the names `framewall status` shows
+#                  (Linux output names such as eDP-1; on Windows display
+#                  names such as "\\.\DISPLAY1")
+#   "none"         virtual monitors only
+# Screens left out keep working where they are; the wall is placed to their
+# right. On Linux, screens in the wall should use 100% scaling.
+physical = "all"
+
+# Wall presets: "COUNT WIDTHxHEIGHT REFRESH"
+#   COUNT    number of virtual monitors, split left and right of the physical
+#            screens (side by side; the headset shows each as its own panel)
+#   REFRESH  virtual monitor refresh rate AND stream fps. Match your
+#            headset's refresh rate (e.g. 90, 108, 120, 144): the headset
+#            picks the preset matching it.
+presets = [
+    "2 1920x1080 144",
+    "2 1920x1080 120",
+    "2 1920x1080 108",
+    "2 1920x1080 90",
+]

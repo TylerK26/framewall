@@ -1,0 +1,15 @@
+[package]
+name = "framewall-host-api"
+description = "framewall host: what the platform crates (Linux desktops, Linux video, Windows) implement"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+framewall-proto.workspace = true
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+toml.workspace = true

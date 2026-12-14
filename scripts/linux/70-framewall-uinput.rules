@@ -1,0 +1,3 @@
+# framewall: the user at the seat may create input devices (the headset's
+# mouse, keyboard and gamepad) through /dev/uinput.
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

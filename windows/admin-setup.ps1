@@ -4,8 +4,7 @@
 #>
 param(
     [Parameter(Mandatory)] [string]$DriverDir,
-    [Parameter(Mandatory)] [string]$TcpPorts,
-    [Parameter(Mandatory)] [string]$UdpPorts,
+    [Parameter(Mandatory)] [int]$Port,
     [switch]$NoViGEm,
     [switch]$Yes
 )
@@ -55,11 +54,11 @@ if (-not $NoViGEm -and $vigem -and -not (Get-Service -Name ViGEmBus -ErrorAction
     }
 }
 
-# --- Firewall: only the ports the headset needs ---
+# --- Firewall: the one port the headset needs (TCP control, UDP stream and discovery) ---
 Get-NetFirewallRule -Group 'framewall' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 New-NetFirewallRule -DisplayName 'framewall (TCP)' -Group 'framewall' -Direction Inbound -Action Allow `
-    -Protocol TCP -LocalPort ($TcpPorts -split ',') -Profile Private, Domain | Out-Null
+    -Protocol TCP -LocalPort $Port -Profile Private, Domain | Out-Null
 New-NetFirewallRule -DisplayName 'framewall (UDP)' -Group 'framewall' -Direction Inbound -Action Allow `
-    -Protocol UDP -LocalPort ($UdpPorts -split ',') -Profile Private, Domain | Out-Null
-Write-Host "framewall: firewall open for TCP $TcpPorts and UDP $UdpPorts (private and domain networks)"
+    -Protocol UDP -LocalPort $Port -Profile Private, Domain | Out-Null
+Write-Host "framewall: firewall open for TCP and UDP $Port (private and domain networks)"
 exit 0

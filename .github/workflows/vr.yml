@@ -1,0 +1,48 @@
+name: vr
+
+# The headset app (framewall-vr, Steam Frame / aarch64): unit tests on the
+# runner, then a cross build with cargo-zigbuild (no headset or C
+# dependencies needed) into the release tarball. Tags like 1.0.0 publish it
+# as a release.
+
+on:
+  push:
+    branches: [main]
+    tags: ['[0-9]*.[0-9]*.[0-9]*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --locked -p framewall-vr
+      - name: zig and cargo-zigbuild
+        run: |
+          # cargo-zigbuild runs zig through `python3 -m ziglang`.
+          python3 -m pip install --user --break-system-packages ziglang cargo-zigbuild
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Package
+        run: |
+          # Release tags (1.0.0) name the package; anything else (main, a
+          # pull request's N/merge) uses the commit.
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=$GITHUB_REF_NAME; else version=${GITHUB_SHA::7}; fi
+          scripts/vr/package.sh --version "$version" --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: framewall-vr-steamos-aarch64
+          path: dist/framewall-vr-*-steamos-aarch64.tar.gz*
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/framewall-vr-*-steamos-aarch64.tar.gz*
