@@ -44,8 +44,11 @@ mv -f "$launcher.new" "$launcher"
 # The binary needs only glibc; Vulkan, OpenXR, PulseAudio and the video
 # decoder are found at run time. Check what it will find.
 [[ -e /dev/video-dec0 ]] || echo "warning: no /dev/video-dec0 (the hardware video decoder)" >&2
-ls /usr/lib/libpulse-simple.so.0 /usr/lib64/libpulse-simple.so.0 /usr/lib/*/libpulse-simple.so.0 >/dev/null 2>&1 ||
-    echo "note: no libpulse-simple.so.0: framewall-vr will play no sound" >&2
+have_pulse=0
+for f in /usr/lib/libpulse-simple.so.0 /usr/lib64/libpulse-simple.so.0 /usr/lib/*/libpulse-simple.so.0; do
+    [[ -e "$f" ]] && have_pulse=1
+done
+((have_pulse)) || echo "note: no libpulse-simple.so.0: framewall-vr will play no sound" >&2
 
 echo "installed: $prefix/framewall-vr"
 echo "launcher:  $launcher"
