@@ -13,14 +13,14 @@ needed.
 
 | Host | Status |
 |---|---|
-| **niri** | Capture and encoding tested; virtual monitors not yet tested with this version |
+| **niri** | Tested with the Steam Frame: virtual monitors, 144 Hz, foveation, input, sound, panel editing |
 | **KDE Plasma 6** (Wayland) | Untested in this version |
 | **Windows 10/11** | Untested in this version |
 | **Sway, Hyprland**, other wlroots-style compositors (labwc, Wayfire, river, ...) | Untested in this version |
 | **GNOME** (Wayland) | Untested in this version |
 
-> 0.4 is a rewrite. The Sunshine-based 0.3 ran on KDE, niri and Windows;
-> 0.4 keeps every desktop it supported, but most of the new code has only
+> 1.0 is a rewrite. The Sunshine-based 0.3 ran on KDE, niri and Windows;
+> 1.0 keeps every desktop it supported, but most of the new code has only
 > been tested piece by piece so far. Use 0.3 (the `main` branch's
 > releases) if you need something proven.
 
@@ -302,7 +302,7 @@ service). `FRAMEWALL_LOG=debug` logs more; the service's log is
 
 ## Known limitations
 
-- Most of 0.4 is untested on real hardware so far (see the table at the
+- Most of 1.0 is untested on real hardware so far (see the table at the
   top).
 - Linux: screens in the wall should use 100% scaling and no rotation.
 - Don't add or remove other monitors while a wall is streaming: the desktop

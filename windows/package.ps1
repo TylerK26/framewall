@@ -8,7 +8,7 @@
   (.github/workflows/windows.yml) and also with pwsh on Linux.
 
 .EXAMPLE
-  pwsh windows/package.ps1 -BinDir target/x86_64-pc-windows-msvc/release -FfmpegDir ffmpeg -Version 0.4.0
+  pwsh windows/package.ps1 -BinDir target/x86_64-pc-windows-msvc/release -FfmpegDir ffmpeg -Version 1.0.0
 #>
 param(
     [Parameter(Mandatory)] [string]$BinDir,          # framewall.exe and framewallw.exe

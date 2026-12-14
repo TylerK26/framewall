@@ -2,7 +2,7 @@ name: vr
 
 # The headset app (framewall-vr, Steam Frame / aarch64): unit tests on the
 # runner, then a cross build with cargo-zigbuild (no headset or C
-# dependencies needed) into the release tarball. Tags like 0.4.0 publish it
+# dependencies needed) into the release tarball. Tags like 1.0.0 publish it
 # as a release.
 
 on:

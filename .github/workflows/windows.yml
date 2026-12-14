@@ -7,7 +7,7 @@ name: windows
 on:
   push:
     branches: [main]
-    tags: ['[0-9]*']   # release tags: 0.4.0, ...
+    tags: ['[0-9]*']   # release tags: 1.0.0, ...
     paths: ['crates/**', 'Cargo.toml', 'Cargo.lock', 'windows/**', '.github/workflows/windows.yml']
   pull_request:
     paths: ['crates/host-windows/**', 'windows/**', '.github/workflows/windows.yml']

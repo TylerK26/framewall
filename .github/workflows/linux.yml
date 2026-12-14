@@ -1,7 +1,7 @@
 name: linux
 
 # Tests, and the Linux host build: framewall + framewall-vkms-helper in a
-# tarball with the install script. Tags like 0.4.0 publish it as a release.
+# tarball with the install script. Tags like 1.0.0 publish it as a release.
 
 on:
   push:

@@ -60,7 +60,7 @@ if (-not $SkipAdmin) {
 }
 
 # 2. Stop a running framewall before replacing its files (this version's,
-#    or the Python/Sunshine one before 0.4).
+#    or the Python/Sunshine one before 1.0).
 $installedExe = Join-Path $InstallDir 'framewall.exe'
 $oldCmd = Join-Path $InstallDir 'framewall.cmd'
 if (Test-Path $installedExe) { & $installedExe uninstall | Out-Null }
